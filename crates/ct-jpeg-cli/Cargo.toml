@@ -1,0 +1,16 @@
+[package]
+name = "ct-jpeg-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line interface for the CT-JPEG psychovisual JPEG encoder"
+
+[[bin]]
+name = "ct-jpeg"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+ct-jpeg-core = { path = "../ct-jpeg-core" }
+image.workspace = true

@@ -1,0 +1,6 @@
+/target/
+/bench_out/
+/ci/corpus/_prepared/
+*.profraw
+*.profdata
+repomix-output.xml

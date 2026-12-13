@@ -1,0 +1,23 @@
+
+[package]
+name = "ct-jpeg-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Perceptual metrology, BD-rate, and decoder conformance suite for CT-JPEG"
+
+[dependencies]
+butteraugli.workspace = true
+clap.workspace = true
+ct-jpeg-core = { path = "../ct-jpeg-core" }
+fast-ssim2.workspace = true
+image.workspace = true
+imgref.workspace = true
+jpeg-decoder.workspace = true
+rgb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zune-jpeg.workspace = true

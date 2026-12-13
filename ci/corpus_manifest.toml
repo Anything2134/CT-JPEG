@@ -1,0 +1,39 @@
+
+[corpus]
+version = "0.1.0"
+authorized_metrics = ["butteraugli", "ssimulacra2", "ciede2000", "cambi", "cvvdp"]
+excluded_metrics = ["psnr", "plain_ssim"]
+
+[decoders]
+required_rust = ["zune-jpeg", "jpeg-decoder"]
+required_native = ["djpeg"]
+
+[[domains]]
+id = "domain1_photo"
+title = "Natural Photography & Portraits"
+dir = "ci/corpus/domain1_photo"
+focus = ["ac-bias", "ciede2000", "ssimulacra2"]
+
+[[domains]]
+id = "domain2_dark_16bit"
+title = "Nocturnal & Low-Key Gradients (16-bit Source)"
+dir = "ci/corpus/domain2_dark_16bit"
+focus = ["f32_precision", "sub_lsb_dithering", "cambi"]
+
+[[domains]]
+id = "domain3_texture_grain"
+title = "High-Entropy Textures & Photochemical Film Scans"
+dir = "ci/corpus/domain3_texture_grain"
+focus = ["structure_tensor_isotropy", "micro_texture"]
+
+[[domains]]
+id = "domain4_ui_text"
+title = "UI, Typography, Vector Art & Cel Illustration"
+dir = "ci/corpus/domain4_ui_text"
+focus = ["overshoot_deringing", "min_var_4x4", "sharp_yuv", "auto_444"]
+
+[[domains]]
+id = "domain5_reencode_hdr"
+title = "Re-Compressed JPEG Sources & HDR EXR/AVIF"
+dir = "ci/corpus/domain5_reencode_hdr"
+focus = ["wang_muijs_guard", "iso_21496_1_gainmap"]
