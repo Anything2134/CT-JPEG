@@ -1,0 +1,156 @@
+name: CT-JPEG CI & Perceptual Metrology
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      max_per_domain:
+        description: "Max images per corpus domain for benchmark run"
+        required: false
+        default: "6"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-checks:
+    name: Rust Lint, Unit Tests & Decoder Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install libjpeg-turbo tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libjpeg-turbo-progs
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+      - name: Run Phase 0 smoke conformance & metric check
+        run: cargo run --release -p ct-jpeg-bench -- smoke --require-djpeg
+
+  baselines-metrology:
+    name: Reference Encoders (MozJPEG, Jpegli, CAMBI) & Corpus BD-Rate
+    needs: rust-checks
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      contains(github.event.pull_request.labels.*.name, 'run-bench')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install build dependencies for reference tools & RAW prep
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build nasm meson pkg-config clang \
+            libjpeg-turbo-progs libpng-dev zlib1g-dev libraw-bin python3
+
+      - name: Cache reference encoder & VMAF binaries
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/ct-jpeg-tools
+          key: ct-jpeg-ref-tools-v1-moz4.1.5-vmaf3.0.0-jpegli
+
+      - name: Build MozJPEG (static cjpeg -> mozcjpeg)
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local/ct-jpeg-tools/bin /tmp/refbuild
+          cd /tmp/refbuild
+          git clone --depth 1 --branch v4.1.5 https://github.com/mozilla/mozjpeg.git
+          cmake -S mozjpeg -B mozjpeg-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DENABLE_SHARED=OFF \
+            -DPNG_SUPPORTED=0
+          cmake --build mozjpeg-build --target cjpeg-static
+          cp mozjpeg-build/cjpeg-static ~/.local/ct-jpeg-tools/bin/mozcjpeg
+          chmod +x ~/.local/ct-jpeg-tools/bin/mozcjpeg
+
+      - name: Build Jpegli (cjpegli)
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          cd /tmp/refbuild
+          git clone --depth 1 --recursive https://github.com/google/jpegli.git
+          cmake -S jpegli -B jpegli-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DBUILD_TESTING=OFF \
+            -DJPEGLI_STATIC=ON \
+            -DJPEGLI_ENABLE_JPEGLI_LIBJPEG=OFF \
+            -DJPEGLI_ENABLE_OPENEXR=OFF \
+            -DJPEGLI_ENABLE_DEVTOOLS=OFF
+          cmake --build jpegli-build --target cjpegli
+          cp jpegli-build/tools/cjpegli ~/.local/ct-jpeg-tools/bin/cjpegli
+          chmod +x ~/.local/ct-jpeg-tools/bin/cjpegli
+
+      - name: Build Netflix VMAF CLI (CAMBI support)
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          cd /tmp/refbuild
+          git clone --depth 1 --branch v3.0.0 https://github.com/Netflix/vmaf.git
+          meson setup vmaf/libvmaf/build vmaf/libvmaf \
+            --buildtype=release \
+            --default-library=static \
+            -Denable_tests=false \
+            -Denable_docs=false
+          ninja -C vmaf/libvmaf/build
+          cp vmaf/libvmaf/build/tools/vmaf ~/.local/ct-jpeg-tools/bin/vmaf
+          chmod +x ~/.local/ct-jpeg-tools/bin/vmaf
+
+      - name: Build CT-JPEG workspace in release mode
+        run: cargo build --release --workspace
+
+      - name: Prepare 16-bit TIFFs from RAW corpus (if present)
+        run: bash scripts/prepare_corpus.sh
+
+      - name: Run automated perceptual benchmark & conformance suite
+        env:
+          PATH: "${{ env.HOME }}/.local/ct-jpeg-tools/bin:${{ env.PATH }}"
+        run: |
+          MAX_PER_DOM="${{ github.event.inputs.max_per_domain || '4' }}"
+          python3 scripts/bench_baselines.py \
+            --bench-bin target/release/ct-jpeg-bench \
+            --max-per-domain "$MAX_PER_DOM" \
+            --require-djpeg \
+            --out-dir bench_out
+
+      - name: Publish summary to GitHub Actions UI
+        if: always() && hashFiles('bench_out/summary.md') != ''
+        run: cat bench_out/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark JSON & Markdown artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ct-jpeg-metrology-report
+          path: bench_out/
+

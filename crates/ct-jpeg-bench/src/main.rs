@@ -1,7 +1,7 @@
 mod conformance;
 mod metrics;
 
-use std::io::Cursor;
+use std::io::{Cursor, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -18,16 +18,36 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum BenchCmd {
-    /// Runs an in-memory Phase 0 synthetic 5-domain smoke benchmark using baseline JPEG.
+    /// Runs an in-memory Phase 0 synthetic smoke benchmark using baseline JPEG.
     Smoke {
         /// Fail if external `djpeg` (libjpeg-turbo) is not installed.
         #[arg(long)]
         require_djpeg: bool,
     },
-    /// Evaluates perceptual scores between a reference PNG and a candidate JPEG/PNG.
+    /// Evaluates perceptual scores between a reference image and a candidate JPEG/PNG.
     Compare {
         reference: PathBuf,
         distorted: PathBuf,
+    },
+    /// Verifies a JPEG bitstream against zune-jpeg, jpeg-decoder, and optional djpeg.
+    Verify {
+        jpeg: PathBuf,
+        #[arg(long)]
+        width: u16,
+        #[arg(long)]
+        height: u16,
+        #[arg(long)]
+        require_djpeg: bool,
+    },
+    /// Exports any supported image (PNG/TIFF/JPEG) to tightly packed binary P6 PPM.
+    ExportPpm {
+        input: PathBuf,
+        output: PathBuf,
+    },
+    /// Exports any supported image to even-padded YUV4MPEG2 (BT.709 4:2:0) for `vmaf --feature cambi`.
+    ExportY4m {
+        input: PathBuf,
+        output: PathBuf,
     },
 }
 
@@ -35,7 +55,6 @@ fn make_synthetic_gradient_and_edges(width: u32, height: u32) -> Vec<u8> {
     let mut buf = Vec::with_capacity((width * height * 3) as usize);
     for y in 0..height {
         for x in 0..width {
-            // Smooth dark gradient background (Domain 2) + crisp saturated UI rect (Domain 4)
             let in_ui_box = (24..96).contains(&x) && (24..72).contains(&y);
             if in_ui_box {
                 if (x + y) % 8 < 4 {
@@ -60,6 +79,69 @@ fn encode_reference_baseline_jpeg(rgb: &[u8], width: u32, height: u32, quality: 
     enc.write_image(rgb, width, height, image::ExtendedColorType::Rgb8)
         .expect("reference baseline JPEG encode");
     out
+}
+
+fn write_ppm_p6(path: &PathBuf, rgb: &[u8], width: u32, height: u32) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    write!(file, "P6\n{width} {height}\n255\n")?;
+    file.write_all(rgb)?;
+    Ok(())
+}
+
+fn write_y4m_bt709_420(path: &PathBuf, rgb: &[u8], width: u32, height: u32) -> std::io::Result<()> {
+    let w = width as usize;
+    let h = height as usize;
+    let wp = w + (w % 2);
+    let hp = h + (h % 2);
+
+    let mut y_plane = vec![16u8; wp * hp];
+    let mut cb_full = vec![0.0f64; wp * hp];
+    let mut cr_full = vec![0.0f64; wp * hp];
+
+    for py in 0..hp {
+        let sy = py.min(h - 1);
+        for px in 0..wp {
+            let sx = px.min(w - 1);
+            let idx_in = (sy * w + sx) * 3;
+            let r = f64::from(rgb[idx_in]);
+            let g = f64::from(rgb[idx_in + 1]);
+            let b = f64::from(rgb[idx_in + 2]);
+
+            // ITU-R BT.709 limited range [16..235] luma, [16..240] chroma
+            let y = 16.0 + 0.182586 * r + 0.614231 * g + 0.062007 * b;
+            let cb = 128.0 + (-0.100644 * r - 0.338572 * g + 0.439216 * b);
+            let cr = 128.0 + (0.439216 * r - 0.398942 * g - 0.040274 * b);
+
+            let idx_out = py * wp + px;
+            y_plane[idx_out] = y.round().clamp(16.0, 235.0) as u8;
+            cb_full[idx_out] = cb;
+            cr_full[idx_out] = cr;
+        }
+    }
+
+    let cw = wp / 2;
+    let ch = hp / 2;
+    let mut cb_plane = vec![128u8; cw * ch];
+    let mut cr_plane = vec![128u8; cw * ch];
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let i00 = (2 * cy) * wp + (2 * cx);
+            let i01 = i00 + 1;
+            let i10 = i00 + wp;
+            let i11 = i10 + 1;
+            let cb = 0.25 * (cb_full[i00] + cb_full[i01] + cb_full[i10] + cb_full[i11]);
+            let cr = 0.25 * (cr_full[i00] + cr_full[i01] + cr_full[i10] + cr_full[i11]);
+            cb_plane[cy * cw + cx] = cb.round().clamp(16.0, 240.0) as u8;
+            cr_plane[cy * cw + cx] = cr.round().clamp(16.0, 240.0) as u8;
+        }
+    }
+
+    let mut file = std::fs::File::create(path)?;
+    write!(file, "YUV4MPEG2 W{wp} H{hp} F1:1 Ip A1:1 C420jpeg\nFRAME\n")?;
+    file.write_all(&y_plane)?;
+    file.write_all(&cb_plane)?;
+    file.write_all(&cr_plane)?;
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -109,7 +191,10 @@ fn main() -> ExitCode {
             println!("Phase 0 Metrology Smoke OK (self BD-rate={same_bd:.6}%)");
             ExitCode::SUCCESS
         }
-        BenchCmd::Compare { reference, distorted } => {
+        BenchCmd::Compare {
+            reference,
+            distorted,
+        } => {
             let r = match image::open(&reference) {
                 Ok(img) => img.to_rgb8(),
                 Err(e) => {
@@ -140,6 +225,62 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        BenchCmd::Verify {
+            jpeg,
+            width,
+            height,
+            require_djpeg,
+        } => {
+            let bytes = match std::fs::read(&jpeg) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error reading `{}`: {e}", jpeg.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            match conformance::verify_jpeg_decoders(&bytes, width, height, require_djpeg) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string(&rep).unwrap());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("conformance failure: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        BenchCmd::ExportPpm { input, output } => {
+            let img = match image::open(&input) {
+                Ok(i) => i.to_rgb8(),
+                Err(e) => {
+                    eprintln!("error loading `{}`: {e}", input.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (w, h) = img.dimensions();
+            if let Err(e) = write_ppm_p6(&output, &img.into_raw(), w, h) {
+                eprintln!("error writing PPM: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!("{w} {h}");
+            ExitCode::SUCCESS
+        }
+        BenchCmd::ExportY4m { input, output } => {
+            let img = match image::open(&input) {
+                Ok(i) => i.to_rgb8(),
+                Err(e) => {
+                    eprintln!("error loading `{}`: {e}", input.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (w, h) = img.dimensions();
+            if let Err(e) = write_y4m_bt709_420(&output, &img.into_raw(), w, h) {
+                eprintln!("error writing Y4M: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!("{w} {h}");
+            ExitCode::SUCCESS
         }
     }
 }
