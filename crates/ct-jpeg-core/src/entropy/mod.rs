@@ -138,8 +138,8 @@ impl HuffmanTable {
         let mut lens = [0u8; 256];
         let mut code: u32 = 0;
         let mut val_idx = 0usize;
-        for bit_len in 1..=16usize {
-            let count = usize::from(bits[bit_len]);
+        for (bit_len, &count_u8) in bits.iter().enumerate().skip(1) {
+            let count = usize::from(count_u8);
             for _ in 0..count {
                 let sym = usize::from(vals[val_idx]);
                 codes[sym] = code as u16;
@@ -461,23 +461,31 @@ fn run_progressive_dc_pass(
     dc_freqs
 }
 
-fn run_progressive_ac_pass(
-    blocks: &[[i16; 64]],
+#[derive(Clone, Copy)]
+struct AcScanView<'a> {
+    comp_id: u8,
+    blocks: &'a [[i16; 64]],
     stride_blocks: usize,
     active_cols: usize,
     active_rows: usize,
-    ss: usize,
-    se: usize,
+    ss: u8,
+    se: u8,
+}
+
+fn run_progressive_ac_pass(
+    scan: &AcScanView<'_>,
     ac_table: Option<&HuffmanTable>,
     out: Option<&mut Vec<u8>>,
 ) -> [u64; 256] {
     let mut freqs = [0u64; 256];
     let mut bw = out.map(BitWriter::new);
     let mut eob_run: u16 = 0;
+    let ss = usize::from(scan.ss);
+    let se = usize::from(scan.se);
 
-    for by in 0..active_rows {
-        for bx in 0..active_cols {
-            let block = &blocks[by * stride_blocks + bx];
+    for by in 0..scan.active_rows {
+        for bx in 0..scan.active_cols {
+            let block = &scan.blocks[by * scan.stride_blocks + bx];
             let last_rel = block[ss..=se].iter().rposition(|&c| c != 0);
             let Some(rel_idx) = last_rel else {
                 eob_run += 1;
@@ -538,39 +546,12 @@ fn run_progressive_ac_pass(
     freqs
 }
 
-fn emit_progressive_ac_scan(
-    out: &mut Vec<u8>,
-    comp_id: u8,
-    blocks: &[[i16; 64]],
-    stride_blocks: usize,
-    active_cols: usize,
-    active_rows: usize,
-    ss: u8,
-    se: u8,
-) {
-    let freqs = run_progressive_ac_pass(
-        blocks,
-        stride_blocks,
-        active_cols,
-        active_rows,
-        usize::from(ss),
-        usize::from(se),
-        None,
-        None,
-    );
+fn emit_progressive_ac_scan(out: &mut Vec<u8>, scan: &AcScanView<'_>) {
+    let freqs = run_progressive_ac_pass(scan, None, None);
     let table = HuffmanTable::from_frequencies(&freqs);
     write_dht(out, 1, 0, &table);
-    write_sos(out, &[(comp_id, 0, 0)], ss, se, 0, 0);
-    run_progressive_ac_pass(
-        blocks,
-        stride_blocks,
-        active_cols,
-        active_rows,
-        usize::from(ss),
-        usize::from(se),
-        Some(&table),
-        Some(out),
-    );
+    write_sos(out, &[(scan.comp_id, 0, 0)], scan.ss, scan.se, 0, 0);
+    run_progressive_ac_pass(scan, Some(&table), Some(out));
 }
 
 /// Encodes compliant Progressive JPEG (SOF2) with joint DC + spectral AC scans and `EOBn`.
@@ -599,30 +580,35 @@ pub fn encode_progressive_sof2(
     run_progressive_dc_pass(planes, comp_blocks, Some(&dc_tables), Some(out));
 
     // Non-interleaved spectral AC scans use actual ceil(comp_w/8) x ceil(comp_h/8) block grids
-    let y_stride = planes.planes[0].padded_width / 8;
-    let y_cols = planes.planes[0].blocks_w();
-    let y_rows = planes.planes[0].blocks_h();
-    emit_progressive_ac_scan(out, 1, &comp_blocks[0], y_stride, y_cols, y_rows, 1, 5);
+    let y_scan_low = AcScanView {
+        comp_id: 1,
+        blocks: &comp_blocks[0],
+        stride_blocks: planes.planes[0].padded_width / 8,
+        active_cols: planes.planes[0].blocks_w(),
+        active_rows: planes.planes[0].blocks_h(),
+        ss: 1,
+        se: 5,
+    };
+    emit_progressive_ac_scan(out, &y_scan_low);
 
     if !is_gray {
-        for comp in 1..=2 {
-            let stride = planes.planes[comp].padded_width / 8;
-            let cols = planes.planes[comp].blocks_w();
-            let rows = planes.planes[comp].blocks_h();
-            emit_progressive_ac_scan(
-                out,
-                (comp + 1) as u8,
-                &comp_blocks[comp],
-                stride,
-                cols,
-                rows,
-                1,
-                63,
-            );
+        for (comp, comp_data) in comp_blocks.iter().enumerate().skip(1) {
+            let plane = &planes.planes[comp];
+            let c_scan = AcScanView {
+                comp_id: (comp + 1) as u8,
+                blocks: comp_data,
+                stride_blocks: plane.padded_width / 8,
+                active_cols: plane.blocks_w(),
+                active_rows: plane.blocks_h(),
+                ss: 1,
+                se: 63,
+            };
+            emit_progressive_ac_scan(out, &c_scan);
         }
     }
 
-    emit_progressive_ac_scan(out, 1, &comp_blocks[0], y_stride, y_cols, y_rows, 6, 63);
+    let y_scan_high = AcScanView { ss: 6, se: 63, ..y_scan_low };
+    emit_progressive_ac_scan(out, &y_scan_high);
 }
 
 #[cfg(test)]

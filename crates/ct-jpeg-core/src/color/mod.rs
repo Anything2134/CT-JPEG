@@ -148,7 +148,7 @@ pub fn rgb8_to_ycbcr_planes(
         let b = f32::from(b8);
         // Full-range ITU-R BT.601
         y_raw[idx] = 0.299 * r + 0.587 * g + 0.114 * b;
-        cb_raw[idx] = 128.0 - 0.168_735_89 * r - 0.331_264_11 * g + 0.5 * b;
+        cb_raw[idx] = 128.0 - 0.168_735_89 * r - 0.331_264_1 * g + 0.5 * b;
         cr_raw[idx] = 128.0 + 0.5 * r - 0.418_687_59 * g - 0.081_312_41 * b;
     }
 
