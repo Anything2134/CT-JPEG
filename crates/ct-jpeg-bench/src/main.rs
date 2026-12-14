@@ -46,6 +46,8 @@ enum BenchCmd {
     ExportPpm { input: PathBuf, output: PathBuf },
     /// Exports any supported image to even-padded YUV4MPEG2 (BT.709 4:2:0) for `vmaf --feature cambi`.
     ExportY4m { input: PathBuf, output: PathBuf },
+    /// Verifies bit-exact SHA-256 determinism between two encoded JPEG files.
+    CheckDeterminism { file_a: PathBuf, file_b: PathBuf },
 }
 
 fn make_synthetic_gradient_and_edges(width: u32, height: u32) -> Vec<u8> {
@@ -146,11 +148,17 @@ fn main() -> ExitCode {
     match cli.cmd {
         BenchCmd::Smoke { require_djpeg } => {
             let (w, h) = (128u32, 128u32);
-            let src = make_synthetic_gradient_and_edges(w, h);
+            let mut prof = ct_jpeg_core::prof::Profiler::new(true);
+            let src = prof.measure(ct_jpeg_core::prof::Stage::Color, || {
+                make_synthetic_gradient_and_edges(w, h)
+            });
+            let default_dist = ct_jpeg_core::quality_to_distance(85.0);
             let mut curve = Vec::new();
 
             for q in [45u8, 65, 80, 92] {
-                let jpeg = encode_reference_baseline_jpeg(&src, w, h, q);
+                let jpeg = prof.measure(ct_jpeg_core::prof::Stage::Bitpack, || {
+                    encode_reference_baseline_jpeg(&src, w, h, q)
+                });
                 let bpp = (jpeg.len() as f64 * 8.0) / f64::from(w * h);
 
                 let conf = match conformance::verify_jpeg_decoders(
@@ -185,7 +193,8 @@ fn main() -> ExitCode {
             }
 
             let same_bd = metrics::bd_rate(&curve, &curve).expect("self bd_rate");
-            println!("Phase 0 Metrology Smoke OK (self BD-rate={same_bd:.6}%)");
+            println!("Phase 0 OK (dist={default_dist:.3}, self_bd={same_bd:.6}%)");
+            print!("{}", prof.report().format_table());
             ExitCode::SUCCESS
         }
         BenchCmd::Compare {
@@ -278,6 +287,32 @@ fn main() -> ExitCode {
             }
             println!("{w} {h}");
             ExitCode::SUCCESS
+        }
+        BenchCmd::CheckDeterminism { file_a, file_b } => {
+            let bytes_a = match std::fs::read(&file_a) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error reading `{}`: {e}", file_a.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let bytes_b = match std::fs::read(&file_b) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error reading `{}`: {e}", file_b.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            match conformance::assert_thread_determinism(&bytes_a, &bytes_b) {
+                Ok(sha256) => {
+                    println!("{}", serde_json::json!({ "sha256": sha256 }));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("determinism failure: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

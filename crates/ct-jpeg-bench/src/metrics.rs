@@ -37,10 +37,8 @@ pub struct PerceptualScores {
 }
 
 fn rgb8_slice_to_vec(bytes: &[u8]) -> Vec<RGB8> {
-    bytes
-        .chunks_exact(3)
-        .map(|c| RGB8::new(c[0], c[1], c[2]))
-        .collect()
+    let (pixels, _) = bytes.as_chunks::<3>();
+    pixels.iter().map(|c| RGB8::new(c[0], c[1], c[2])).collect()
 }
 
 /// Evaluates all Phase 0 perceptual metrics for tightly packed RGB8 sRGB images.
@@ -128,7 +126,9 @@ pub fn compute_ciede2000_stats(ref_rgb: &[u8], dist_rgb: &[u8]) -> (f64, f64) {
     }
     let mut vals = Vec::with_capacity(n);
     let mut sum = 0.0f64;
-    for (a, b) in ref_rgb.chunks_exact(3).zip(dist_rgb.chunks_exact(3)) {
+    let (ref_px, _) = ref_rgb.as_chunks::<3>();
+    let (dist_px, _) = dist_rgb.as_chunks::<3>();
+    for (a, b) in ref_px.iter().zip(dist_px.iter()) {
         let lab1 = srgb_u8_to_lab_d65(a[0], a[1], a[2]);
         let lab2 = srgb_u8_to_lab_d65(b[0], b[1], b[2]);
         let de = ciede2000_lab(lab1, lab2);
@@ -264,8 +264,9 @@ pub fn estimate_cambi_proxy_rgb8(rgb: &[u8], width: usize, height: usize) -> f64
     if width < 4 || height < 4 {
         return 0.0;
     }
-    let luma: Vec<u8> = rgb
-        .chunks_exact(3)
+    let (luma_px, _) = rgb.as_chunks::<3>();
+    let luma: Vec<u8> = luma_px
+        .iter()
         .map(|p| {
             let y = 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
             y.round().clamp(0.0, 255.0) as u8
