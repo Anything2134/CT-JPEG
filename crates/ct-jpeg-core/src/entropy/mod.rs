@@ -205,7 +205,7 @@ impl<'a> BitWriter<'a> {
     pub fn flush(mut self) {
         if self.bit_cnt > 0 {
             let pad = 8 - self.bit_cnt;
-            let ones = ((1u16 << pad) - 1) as u16;
+            let ones = (1u16 << pad) - 1;
             self.put_bits(ones, pad as u8);
         }
     }
@@ -304,7 +304,7 @@ fn run_baseline_pass(
     dc_tables: Option<&[HuffmanTable; 2]>,
     ac_tables: Option<&[HuffmanTable; 2]>,
     out: Option<&mut Vec<u8>>,
-) -> ([ [u64; 256]; 2 ], [ [u64; 256]; 2 ]) {
+) -> ([[u64; 256]; 2], [[u64; 256]; 2]) {
     let mut dc_freqs = [[0u64; 256]; 2];
     let mut ac_freqs = [[0u64; 256]; 2];
     let mut bw = out.map(BitWriter::new);
@@ -642,12 +642,18 @@ mod tests {
 
         let mut kraft_scaled: u32 = 0;
         for (sym, &len) in tbl.lens.iter().enumerate() {
-            assert!((1..=16).contains(&len), "invalid code length {len} for sym {sym}");
+            assert!(
+                (1..=16).contains(&len),
+                "invalid code length {len} for sym {sym}"
+            );
             let code = tbl.codes[sym];
             let all_ones = ((1u32 << len) - 1) as u16;
             assert_ne!(code, all_ones, "all-1s codeword emitted for sym {sym}");
             kraft_scaled += 1u32 << (16 - u32::from(len));
         }
-        assert!(kraft_scaled < (1u32 << 16), "Kraft sum >= 1.0 leaves no phantom slot");
+        assert!(
+            kraft_scaled < (1u32 << 16),
+            "Kraft sum >= 1.0 leaves no phantom slot"
+        );
     }
 }

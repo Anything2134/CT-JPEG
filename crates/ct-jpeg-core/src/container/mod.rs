@@ -67,14 +67,7 @@ pub fn write_dht(out: &mut Vec<u8>, table_class: u8, table_id: u8, table: &Huffm
 /// Writes a Scan Header (SOS `0xFF 0xDA`).
 ///
 /// `components` holds `(component_id, dc_table_id, ac_table_id)`.
-pub fn write_sos(
-    out: &mut Vec<u8>,
-    components: &[(u8, u8, u8)],
-    ss: u8,
-    se: u8,
-    ah: u8,
-    al: u8,
-) {
+pub fn write_sos(out: &mut Vec<u8>, components: &[(u8, u8, u8)], ss: u8, se: u8, ah: u8, al: u8) {
     let len = 6u16 + 2 * (components.len() as u16);
     out.extend_from_slice(&[0xFF, 0xDA]);
     out.extend_from_slice(&len.to_be_bytes());
