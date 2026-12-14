@@ -130,13 +130,15 @@ jobs:
           cp vmaf/libvmaf/build/tools/vmaf ~/.local/ct-jpeg-tools/bin/vmaf
           chmod +x ~/.local/ct-jpeg-tools/bin/vmaf
 
+      - name: Add cached reference tools to PATH
+        run: echo "$HOME/.local/ct-jpeg-tools/bin" >> "$GITHUB_PATH"
+
       - name: Verify reference tool binaries
-        env:
-          PATH: "${{ env.HOME }}/.local/ct-jpeg-tools/bin:${{ env.PATH }}"
         run: |
+          command -v cjpeg djpeg mozcjpeg cjpegli vmaf
           cjpeg -version 2>&1 || true
           mozcjpeg -version 2>&1 || true
-          cjpegli --help >/dev/null
+          cjpegli --help 2>&1 | head -n 5 || true
           vmaf --version
 
       - name: Build CT-JPEG workspace in release mode
@@ -146,8 +148,6 @@ jobs:
         run: bash scripts/prepare_corpus.sh
 
       - name: Run automated perceptual benchmark & conformance suite
-        env:
-          PATH: "${{ env.HOME }}/.local/ct-jpeg-tools/bin:${{ env.PATH }}"
         run: |
           MAX_PER_DOM="${{ github.event.inputs.max_per_domain || '2' }}"
           echo "Running corpus benchmark (max images per domain: ${MAX_PER_DOM})"
