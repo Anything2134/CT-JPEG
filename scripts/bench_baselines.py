@@ -82,8 +82,15 @@ def prepare_reference(
         return None
 
     norm_png = tmp_dir / f"norm_{img_path.stem}.png"
-    with Image.open(img_path) as im:
-        im.convert("RGB").save(norm_png, format="PNG")
+    try:
+        with Image.open(img_path) as im:
+            im.convert("RGB").save(norm_png, format="PNG")
+    except Exception as exc:
+        print(
+            f"[warn] skipping `{img_path.name}` (rust: {err_msg}; PIL: {exc})",
+            file=sys.stderr,
+        )
+        return None
     proc2 = run_cmd([bench_bin, "export-ppm", str(norm_png), str(ppm_path)], check=False)
     if proc2.returncode != 0:
         print(
@@ -326,7 +333,7 @@ def main() -> int:
         for domain in manifest.get("domains", []):
             dom_id = domain["id"]
             role = domain.get("role", "rd_benchmark")
-            images = collect_domain_images(domain, args.max_per_domain)
+            images = collect_domain_images(domain, 0)
             if not images:
                 print(f"[skip] {dom_id}: no images found in {domain['dir']}")
                 continue
@@ -335,8 +342,14 @@ def main() -> int:
                 # Domain 5 sanity check: verify decoder conformance of pre-compressed sources
                 checked = 0
                 for img in images:
+                    if args.max_per_domain > 0 and checked >= args.max_per_domain:
+                        break
                     ppm = tmp_dir / "d5.ppm"
-                    dims = run_cmd([bench_bin, "export-ppm", str(img), str(ppm)]).stdout.split()
+                    proc = run_cmd([bench_bin, "export-ppm", str(img), str(ppm)], check=False)
+                    if proc.returncode != 0:
+                        print(f"[warn] skipping Domain 5 `{img.name}`: {proc.stderr.strip()}", file=sys.stderr)
+                        continue
+                    dims = proc.stdout.split()
                     w, h = int(dims[0]), int(dims[1])
                     verify_cmd = [bench_bin, "verify", str(img), "--width", str(w), "--height", str(h)]
                     if args.require_djpeg:
@@ -348,14 +361,18 @@ def main() -> int:
                 continue
 
             dom_data: dict[str, list[dict[str, Any]]] = {t.name: [] for t in tools}
+            processed = 0
 
             for img in images:
+                if args.max_per_domain > 0 and processed >= args.max_per_domain:
+                    break
                 src_ppm = tmp_dir / "source.ppm"
                 prep = prepare_reference(bench_bin, img, src_ppm, tmp_dir)
                 if prep is None:
                     continue
                 ref_img, w, h = prep
                 pixels = w * h
+                processed += 1
 
                 for tool in tools:
                     if tool.kind == "ct-jpeg" and not ct_implemented:
@@ -422,6 +439,10 @@ def main() -> int:
                     )
                 curves[enc_name] = pts
 
+            if not curves:
+                print(f"[warn] {dom_id}: no valid decodable images processed")
+                continue
+
             # Compute BD-rate against libjpeg-turbo (or mozjpeg if turbo missing)
             anchor_name = "libjpeg-turbo" if "libjpeg-turbo" in curves else next(iter(curves), None)
             bd_summary: dict[str, Any] = {}
@@ -447,13 +468,13 @@ def main() -> int:
 
             results["domains"][dom_id] = {
                 "role": role,
-                "images_tested": len(images),
+                "images_tested": processed,
                 "curves": curves,
                 "bd_rate": bd_summary,
                 "raw_samples": dom_data,
             }
 
-            md_lines.append(f"## `{dom_id}` ({len(images)} image(s))")
+            md_lines.append(f"## `{dom_id}` ({processed} image(s))")
             md_lines.append("| Encoder | Q | BPP | Butteraugli | SSIMULACRA2 | CIEDE2000 | CAMBI (vmaf) | CAMBI proxy |")
             md_lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
             for enc_name, pts in curves.items():
