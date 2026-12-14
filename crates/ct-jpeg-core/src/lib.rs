@@ -2,9 +2,9 @@
 
 //! CT-JPEG Core Encoder Library.
 //!
-//! Phase 0 establishes immutable architectural contracts, configuration invariants,
-//! multi-core determinism policy, and stage-level profiling prior to Phase 1
-//! transform and bitstream implementation.
+//! Phase 1A delivers a deterministic, parallel, ITU-T T.81 compliant f32 JPEG encoder
+//! (Baseline SOF0 and Progressive SOF2) with Parseval-orthonormal FDCT, independent Y/Cb/Cr
+//! quantization matrices, and Package-Merge <=16-bit Huffman coding.
 
 pub mod analyze;
 pub mod color;
@@ -15,8 +15,14 @@ pub mod psycho;
 pub mod quantize;
 pub mod transform;
 
+use color::{PlaneF32, ResolvedSubsampling, resolve_subsampling, rgb8_to_ycbcr_planes};
+use container::{write_dqt, write_eoi, write_sof, write_soi_and_jfif};
+use entropy::{encode_baseline_sof0, encode_progressive_sof2};
 use prof::{Profiler, Stage, StageReport};
+use quantize::{build_quant_tables, quantize_block_zigzag};
+use rayon::prelude::*;
 use thiserror::Error;
+use transform::fdct_8x8;
 
 /// Continuous quality specification anchored to perceptual Butteraugli distance or 0..100 quality.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -223,18 +229,15 @@ impl EncoderConfig {
 pub fn quality_to_distance(quality: f32) -> f32 {
     let q = quality.clamp(0.0, 100.0);
     if q >= 90.0 {
-        // High-quality ramp: q=90 -> 1.0, q=100 -> 0.10
         0.10 + (100.0 - q) * 0.09
     } else if q >= 50.0 {
-        // Core photographic range: q=85 -> ~1.35, q=50 -> ~4.2
         1.0 + ((90.0 - q) / 40.0).powf(1.25) * 3.2
     } else {
-        // Low bitrate tail
         4.2 + ((50.0 - q) / 50.0).powf(1.4) * 8.0
     }
 }
 
-/// Execution plan produced during Phase 0 dry-run / pipeline setup.
+/// Execution plan produced during dry-run / pipeline setup.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelinePlan {
     pub width: u32,
@@ -248,6 +251,13 @@ pub struct PipelinePlan {
     pub profile_report: StageReport,
 }
 
+/// Output bytes plus optional stage profiling breakdown.
+#[derive(Debug, Clone)]
+pub struct EncodeOutput {
+    pub jpeg: Vec<u8>,
+    pub profile_report: StageReport,
+}
+
 /// Formal error taxonomy for CT-JPEG core operations.
 #[derive(Debug, Error)]
 pub enum EncodeError {
@@ -257,11 +267,13 @@ pub enum EncodeError {
     BufferSizeMismatch { expected: usize, actual: usize },
     #[error("invalid encoder configuration: {0}")]
     InvalidConfig(String),
+    #[error("failed to configure thread pool: {0}")]
+    ThreadPool(String),
     #[error("CT-JPEG Phase {phase} subsystem not yet implemented: {subsystem}")]
     NotImplementedPhase { phase: u8, subsystem: &'static str },
 }
 
-/// Validates input geometry and constructs a deterministic Phase 0 pipeline execution plan.
+/// Validates input geometry and constructs a deterministic pipeline execution plan.
 pub fn plan_pipeline(
     width: u32,
     height: u32,
@@ -310,18 +322,103 @@ pub fn plan_pipeline(
     })
 }
 
-/// Primary encoding entry point (activated in Phase 1).
+fn fdct_and_quantize_plane(plane: &PlaneF32, qtable: &[u16; 64]) -> Vec<[i16; 64]> {
+    let bx_count = plane.padded_width / 8;
+    let by_count = plane.padded_height / 8;
+    let total_blocks = bx_count * by_count;
+    let mut blocks = vec![[0i16; 64]; total_blocks];
+
+    // Deterministic row-major block processing via rayon
+    blocks
+        .par_chunks_mut(bx_count)
+        .enumerate()
+        .for_each(|(by, row_blocks)| {
+            for (bx, dst) in row_blocks.iter_mut().enumerate() {
+                let spatial = plane.extract_block_shifted(bx, by);
+                let dct = fdct_8x8(&spatial);
+                *dst = quantize_block_zigzag(&dct, qtable);
+            }
+        });
+    blocks
+}
+
+fn run_in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> Result<R, EncodeError> {
+    if threads == 0 {
+        return Ok(f());
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|e| EncodeError::ThreadPool(e.to_string()))?;
+    Ok(pool.install(f))
+}
+
+/// Encodes packed 8-bit sRGB pixels into a compliant JPEG bitstream and stage profile.
+pub fn encode_rgb8_with_report(
+    width: u32,
+    height: u32,
+    rgb8: &[u8],
+    config: &EncoderConfig,
+) -> Result<EncodeOutput, EncodeError> {
+    let plan = plan_pipeline(width, height, PixelFormat::Rgb8, rgb8.len(), config)?;
+    let mut profiler = Profiler::new(config.profile);
+
+    let subsampling = resolve_subsampling(config.subsampling);
+    let planes = profiler.measure(Stage::Color, || {
+        rgb8_to_ycbcr_planes(width, height, rgb8, subsampling)
+    });
+
+    let qtables = build_quant_tables(plan.effective_distance);
+    let comp_blocks = profiler.measure(Stage::Fdct, || {
+        run_in_pool(config.threads, || {
+            let y_blocks = fdct_and_quantize_plane(&planes.planes[0], &qtables.y);
+            if matches!(planes.subsampling, ResolvedSubsampling::Gray) {
+                vec![y_blocks]
+            } else {
+                let cb_blocks = fdct_and_quantize_plane(&planes.planes[1], &qtables.cb);
+                let cr_blocks = fdct_and_quantize_plane(&planes.planes[2], &qtables.cr);
+                vec![y_blocks, cb_blocks, cr_blocks]
+            }
+        })
+    })?;
+
+    let mut jpeg = Vec::with_capacity((width as usize * height as usize) / 4 + 1024);
+    profiler.measure(Stage::Bitpack, || {
+        write_soi_and_jfif(&mut jpeg);
+        write_dqt(&mut jpeg, 0, &qtables.y);
+        if !matches!(planes.subsampling, ResolvedSubsampling::Gray) {
+            write_dqt(&mut jpeg, 1, &qtables.cb);
+            write_dqt(&mut jpeg, 2, &qtables.cr);
+        }
+        write_sof(
+            &mut jpeg,
+            config.progressive,
+            width as u16,
+            height as u16,
+            planes.subsampling,
+        );
+        if config.progressive {
+            encode_progressive_sof2(&mut jpeg, &planes, &comp_blocks);
+        } else {
+            encode_baseline_sof0(&mut jpeg, &planes, &comp_blocks);
+        }
+        write_eoi(&mut jpeg);
+    });
+
+    Ok(EncodeOutput {
+        jpeg,
+        profile_report: profiler.report(),
+    })
+}
+
+/// Primary 8-bit RGB encoding entry point returning the JPEG bitstream.
 pub fn encode_rgb8(
     width: u32,
     height: u32,
     rgb8: &[u8],
     config: &EncoderConfig,
 ) -> Result<Vec<u8>, EncodeError> {
-    let _plan = plan_pipeline(width, height, PixelFormat::Rgb8, rgb8.len(), config)?;
-    Err(EncodeError::NotImplementedPhase {
-        phase: 1,
-        subsystem: "f32 FDCT, Sharp YUV, DQT, and T.81 bitstream writer",
-    })
+    Ok(encode_rgb8_with_report(width, height, rgb8, config)?.jpeg)
 }
 
 #[cfg(test)]
@@ -359,5 +456,37 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.warns_xyb_metadata_strip());
+    }
+
+    #[test]
+    fn encodes_deterministic_baseline_and_progressive_across_threads() {
+        let (w, h) = (53u32, 37u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.push(((x * 7 + y * 3) % 256) as u8);
+                rgb.push(((x * 5 + y * 11) % 256) as u8);
+                rgb.push(((x * 13 + y * 2) % 256) as u8);
+            }
+        }
+        for progressive in [false, true] {
+            let c1 = EncoderConfig {
+                progressive,
+                threads: 1,
+                profile: true,
+                ..Default::default()
+            };
+            let c4 = EncoderConfig {
+                progressive,
+                threads: 4,
+                profile: true,
+                ..Default::default()
+            };
+            let o1 = encode_rgb8_with_report(w, h, &rgb, &c1).expect("1-thread encode");
+            let o4 = encode_rgb8_with_report(w, h, &rgb, &c4).expect("4-thread encode");
+            assert_eq!(o1.jpeg, o4.jpeg, "thread non-determinism detected");
+            assert_eq!(&o1.jpeg[..2], &[0xFF, 0xD8]);
+            assert_eq!(&o1.jpeg[o1.jpeg.len() - 2..], &[0xFF, 0xD9]);
+        }
     }
 }

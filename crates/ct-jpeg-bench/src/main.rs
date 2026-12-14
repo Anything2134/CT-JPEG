@@ -339,4 +339,54 @@ mod tests {
         assert!(scores.ssimulacra2.is_finite());
         assert!(scores.mean_ciede2000 >= 0.0);
     }
+
+    #[test]
+    fn phase1a_arbitrary_dimensions_decoders_and_determinism() {
+        let dims = [
+            (1u32, 1u32),
+            (1, 8),
+            (7, 7),
+            (8, 8),
+            (9, 15),
+            (17, 19),
+            (31, 29),
+            (67, 43),
+        ];
+        let subsamplings = [
+            ct_jpeg_core::SubsamplingMode::Yuv420,
+            ct_jpeg_core::SubsamplingMode::Yuv422,
+            ct_jpeg_core::SubsamplingMode::Yuv444,
+        ];
+        for (w, h) in dims {
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    rgb.push(((x * 29 + y * 13) % 256) as u8);
+                    rgb.push(((x * 7 + y * 41) % 256) as u8);
+                    rgb.push(((x * 19 + y * 5) % 256) as u8);
+                }
+            }
+            for &sub in &subsamplings {
+                for progressive in [false, true] {
+                    let c1 = ct_jpeg_core::EncoderConfig {
+                        progressive,
+                        subsampling: sub,
+                        threads: 1,
+                        ..Default::default()
+                    };
+                    let c4 = ct_jpeg_core::EncoderConfig {
+                        progressive,
+                        subsampling: sub,
+                        threads: 4,
+                        ..Default::default()
+                    };
+                    let j1 = ct_jpeg_core::encode_rgb8(w, h, &rgb, &c1).expect("encode 1t");
+                    let j4 = ct_jpeg_core::encode_rgb8(w, h, &rgb, &c4).expect("encode 4t");
+                    conformance::assert_thread_determinism(&j1, &j4).expect("determinism");
+                    conformance::verify_jpeg_decoders(&j1, w as u16, h as u16, false)
+                        .expect("decode conformance");
+                }
+            }
+        }
+    }
 }

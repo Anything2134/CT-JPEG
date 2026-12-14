@@ -1,1 +1,653 @@
-//! Phase 1/3: Package-Merge Huffman (<=16b, no all-1s), Progressive Scan Optimizer, and BitWriter.
+//! Length-limited Package-Merge Huffman builder (<=16 bits, phantom all-1s guard),
+//! T.81 BitWriter with 0xFF 0x00 stuffing, and Baseline SOF0 / Progressive SOF2 encoders.
+
+use crate::color::{ImagePlanesF32, ResolvedSubsampling};
+use crate::container::{write_dht, write_sos};
+
+const PHANTOM_SYM: u16 = 256;
+
+/// Canonical JPEG Huffman table and fast encoding lookup.
+#[derive(Debug, Clone)]
+pub struct HuffmanTable {
+    /// Number of symbols for bit length `1..=16` (`bits[0]` unused).
+    pub bits: [u8; 17],
+    /// Symbols sorted by canonical code length.
+    pub vals: Vec<u8>,
+    /// Codeword per 8-bit symbol (`0` when length is `0`).
+    pub codes: [u16; 256],
+    /// Bit length per 8-bit symbol (`0` if unused).
+    pub lens: [u8; 256],
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PmNode {
+    Leaf(u16),
+    Pair(usize, usize),
+}
+
+impl HuffmanTable {
+    /// Builds a length-limited canonical JPEG Huffman table (`1 <= len <= 16`)
+    /// guaranteeing no transmitted active symbol receives an all-1s codeword (Invariant IV).
+    #[must_use]
+    pub fn from_frequencies(freqs: &[u64; 256]) -> Self {
+        let mut active: Vec<(u128, u16)> = freqs
+            .iter()
+            .enumerate()
+            .filter_map(|(sym, &f)| {
+                if f > 0 {
+                    Some((u128::from(f) * 2, sym as u16))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if active.is_empty() {
+            // Valid minimal dummy table when a scan emits zero symbols of this class
+            let mut bits = [0u8; 17];
+            bits[1] = 1;
+            let mut codes = [0u16; 256];
+            let mut lens = [0u8; 256];
+            codes[0] = 0;
+            lens[0] = 1;
+            return Self {
+                bits,
+                vals: vec![0],
+                codes,
+                lens,
+            };
+        }
+
+        // Phantom symbol at weight 1 (< 2 <= active weights) reserves the deepest all-1s slot
+        active.push((1, PHANTOM_SYM));
+        active.sort_unstable();
+        let m = active.len();
+
+        let mut arena = Vec::with_capacity(m * 32);
+        let mut leaves = Vec::with_capacity(m);
+        for &(w, sym) in &active {
+            let id = arena.len();
+            arena.push(PmNode::Leaf(sym));
+            leaves.push((w, id));
+        }
+
+        let mut current = leaves.clone();
+        for _ in 1..16 {
+            let mut packages = Vec::with_capacity(current.len() / 2);
+            let (pairs, _) = current.as_chunks::<2>();
+            for &[(w0, n0), (w1, n1)] in pairs {
+                let id = arena.len();
+                arena.push(PmNode::Pair(n0, n1));
+                packages.push((w0 + w1, id));
+            }
+            // Merge sorted `leaves` and `packages`
+            let mut merged = Vec::with_capacity(leaves.len() + packages.len());
+            let mut i = 0;
+            let mut j = 0;
+            while i < leaves.len() && j < packages.len() {
+                if leaves[i].0 <= packages[j].0 {
+                    merged.push(leaves[i]);
+                    i += 1;
+                } else {
+                    merged.push(packages[j]);
+                    j += 1;
+                }
+            }
+            merged.extend_from_slice(&leaves[i..]);
+            merged.extend_from_slice(&packages[j..]);
+            current = merged;
+        }
+
+        let mut raw_lens = [0u8; 257];
+        let mut stack = Vec::with_capacity(64);
+        for &(_, root_id) in &current[..(2 * m - 2)] {
+            stack.push(root_id);
+            while let Some(nid) = stack.pop() {
+                match arena[nid] {
+                    PmNode::Leaf(sym) => raw_lens[usize::from(sym)] += 1,
+                    PmNode::Pair(a, b) => {
+                        stack.push(a);
+                        stack.push(b);
+                    }
+                }
+            }
+        }
+
+        // Drop phantom symbol and collect active symbols sorted by (length, symbol)
+        let mut active_lens: Vec<(u8, u8)> = raw_lens[..256]
+            .iter()
+            .enumerate()
+            .filter_map(|(sym, &len)| {
+                if len > 0 {
+                    Some((len, sym as u8))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        active_lens.sort_unstable();
+
+        let mut bits = [0u8; 17];
+        let mut vals = Vec::with_capacity(active_lens.len());
+        for &(len, sym) in &active_lens {
+            bits[usize::from(len)] += 1;
+            vals.push(sym);
+        }
+
+        let mut codes = [0u16; 256];
+        let mut lens = [0u8; 256];
+        let mut code: u32 = 0;
+        let mut val_idx = 0usize;
+        for bit_len in 1..=16usize {
+            let count = usize::from(bits[bit_len]);
+            for _ in 0..count {
+                let sym = usize::from(vals[val_idx]);
+                codes[sym] = code as u16;
+                lens[sym] = bit_len as u8;
+                code += 1;
+                val_idx += 1;
+            }
+            code <<= 1;
+        }
+
+        Self {
+            bits,
+            vals,
+            codes,
+            lens,
+        }
+    }
+}
+
+/// MSB-first JPEG bitstream writer with automatic `0xFF -> 0xFF 0x00` byte stuffing.
+pub struct BitWriter<'a> {
+    out: &'a mut Vec<u8>,
+    bit_buf: u64,
+    bit_cnt: u32,
+}
+
+impl<'a> BitWriter<'a> {
+    #[must_use]
+    pub fn new(out: &'a mut Vec<u8>) -> Self {
+        Self {
+            out,
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+
+    #[inline]
+    pub fn put_bits(&mut self, bits: u16, nbits: u8) {
+        if nbits == 0 {
+            return;
+        }
+        let n = u32::from(nbits);
+        let masked = u64::from(bits) & ((1u64 << n) - 1);
+        self.bit_buf = (self.bit_buf << n) | masked;
+        self.bit_cnt += n;
+        while self.bit_cnt >= 8 {
+            self.bit_cnt -= 8;
+            let byte = ((self.bit_buf >> self.bit_cnt) & 0xFF) as u8;
+            self.out.push(byte);
+            if byte == 0xFF {
+                self.out.push(0x00);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn put_huff(&mut self, table: &HuffmanTable, symbol: u8) {
+        let idx = usize::from(symbol);
+        self.put_bits(table.codes[idx], table.lens[idx]);
+    }
+
+    /// Pads remaining partial byte with `1` bits per ITU-T T.81 Section F.1.2.3.
+    pub fn flush(mut self) {
+        if self.bit_cnt > 0 {
+            let pad = 8 - self.bit_cnt;
+            let ones = ((1u16 << pad) - 1) as u16;
+            self.put_bits(ones, pad as u8);
+        }
+    }
+}
+
+/// Computes `(category_ssss, extra_bits)` for a signed JPEG coefficient/difference.
+#[inline]
+fn encode_ssss_and_bits(val: i16) -> (u8, u16) {
+    if val == 0 {
+        return (0, 0);
+    }
+    let abs_val = val.unsigned_abs();
+    let ssss = (u16::BITS - abs_val.leading_zeros()) as u8;
+    let bits = if val > 0 {
+        abs_val
+    } else {
+        let mask = (1u16 << ssss) - 1;
+        (!abs_val) & mask
+    };
+    (ssss, bits)
+}
+
+#[inline]
+fn emit_dc(
+    bw: &mut Option<BitWriter<'_>>,
+    freqs: &mut [u64; 256],
+    table: Option<&HuffmanTable>,
+    diff: i16,
+) {
+    let (ssss, bits) = encode_ssss_and_bits(diff);
+    if let (Some(w), Some(t)) = (bw.as_mut(), table) {
+        w.put_huff(t, ssss);
+        w.put_bits(bits, ssss);
+    } else {
+        freqs[usize::from(ssss)] += 1;
+    }
+}
+
+fn process_baseline_block(
+    block: &[i16; 64],
+    prev_dc: &mut i16,
+    dc_freqs: &mut [u64; 256],
+    ac_freqs: &mut [u64; 256],
+    dc_table: Option<&HuffmanTable>,
+    ac_table: Option<&HuffmanTable>,
+    bw: &mut Option<BitWriter<'_>>,
+) {
+    let dc = block[0];
+    let diff = dc - *prev_dc;
+    *prev_dc = dc;
+    emit_dc(bw, dc_freqs, dc_table, diff);
+
+    let last_nz = block[1..64]
+        .iter()
+        .rposition(|&c| c != 0)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+
+    let mut zero_run = 0u8;
+    for &coeff in &block[1..=last_nz] {
+        if coeff == 0 {
+            zero_run += 1;
+            continue;
+        }
+        while zero_run >= 16 {
+            if let (Some(w), Some(t)) = (bw.as_mut(), ac_table) {
+                w.put_huff(t, 0xF0);
+            } else {
+                ac_freqs[0xF0] += 1;
+            }
+            zero_run -= 16;
+        }
+        let (ssss, bits) = encode_ssss_and_bits(coeff);
+        let sym = (zero_run << 4) | ssss;
+        if let (Some(w), Some(t)) = (bw.as_mut(), ac_table) {
+            w.put_huff(t, sym);
+            w.put_bits(bits, ssss);
+        } else {
+            ac_freqs[usize::from(sym)] += 1;
+        }
+        zero_run = 0;
+    }
+
+    if last_nz < 63 {
+        if let (Some(w), Some(t)) = (bw.as_mut(), ac_table) {
+            w.put_huff(t, 0x00);
+        } else {
+            ac_freqs[0x00] += 1;
+        }
+    }
+}
+
+fn run_baseline_pass(
+    planes: &ImagePlanesF32,
+    comp_blocks: &[Vec<[i16; 64]>],
+    dc_tables: Option<&[HuffmanTable; 2]>,
+    ac_tables: Option<&[HuffmanTable; 2]>,
+    out: Option<&mut Vec<u8>>,
+) -> ([ [u64; 256]; 2 ], [ [u64; 256]; 2 ]) {
+    let mut dc_freqs = [[0u64; 256]; 2];
+    let mut ac_freqs = [[0u64; 256]; 2];
+    let mut bw = out.map(BitWriter::new);
+    let mut prev_dc = [0i16; 3];
+
+    let (yh, yv) = planes.subsampling.luma_factors();
+    let y_stride = planes.mcu_cols * usize::from(yh);
+    let is_gray = matches!(planes.subsampling, ResolvedSubsampling::Gray);
+
+    for mcu_y in 0..planes.mcu_rows {
+        for mcu_x in 0..planes.mcu_cols {
+            // Y blocks inside MCU
+            for dy in 0..usize::from(yv) {
+                for dx in 0..usize::from(yh) {
+                    let by = mcu_y * usize::from(yv) + dy;
+                    let bx = mcu_x * usize::from(yh) + dx;
+                    let block = &comp_blocks[0][by * y_stride + bx];
+                    process_baseline_block(
+                        block,
+                        &mut prev_dc[0],
+                        &mut dc_freqs[0],
+                        &mut ac_freqs[0],
+                        dc_tables.map(|t| &t[0]),
+                        ac_tables.map(|t| &t[0]),
+                        &mut bw,
+                    );
+                }
+            }
+            if !is_gray {
+                let c_idx = mcu_y * planes.mcu_cols + mcu_x;
+                for comp in 1..=2 {
+                    let block = &comp_blocks[comp][c_idx];
+                    process_baseline_block(
+                        block,
+                        &mut prev_dc[comp],
+                        &mut dc_freqs[1],
+                        &mut ac_freqs[1],
+                        dc_tables.map(|t| &t[1]),
+                        ac_tables.map(|t| &t[1]),
+                        &mut bw,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(w) = bw {
+        w.flush();
+    }
+    (dc_freqs, ac_freqs)
+}
+
+/// Encodes optimal 2-pass Baseline JPEG (SOF0) into `out` (DHT + SOS + ECS).
+pub fn encode_baseline_sof0(
+    out: &mut Vec<u8>,
+    planes: &ImagePlanesF32,
+    comp_blocks: &[Vec<[i16; 64]>],
+) {
+    let (dc_freqs, ac_freqs) = run_baseline_pass(planes, comp_blocks, None, None, None);
+    let dc_tables = [
+        HuffmanTable::from_frequencies(&dc_freqs[0]),
+        HuffmanTable::from_frequencies(&dc_freqs[1]),
+    ];
+    let ac_tables = [
+        HuffmanTable::from_frequencies(&ac_freqs[0]),
+        HuffmanTable::from_frequencies(&ac_freqs[1]),
+    ];
+
+    let is_gray = matches!(planes.subsampling, ResolvedSubsampling::Gray);
+    write_dht(out, 0, 0, &dc_tables[0]);
+    write_dht(out, 1, 0, &ac_tables[0]);
+    if !is_gray {
+        write_dht(out, 0, 1, &dc_tables[1]);
+        write_dht(out, 1, 1, &ac_tables[1]);
+    }
+
+    let sos_comps: Vec<(u8, u8, u8)> = if is_gray {
+        vec![(1, 0, 0)]
+    } else {
+        vec![(1, 0, 0), (2, 1, 1), (3, 1, 1)]
+    };
+    write_sos(out, &sos_comps, 0, 63, 0, 0);
+    run_baseline_pass(
+        planes,
+        comp_blocks,
+        Some(&dc_tables),
+        Some(&ac_tables),
+        Some(out),
+    );
+}
+
+fn emit_eob_run(
+    eob_run: u16,
+    freqs: &mut [u64; 256],
+    table: Option<&HuffmanTable>,
+    bw: &mut Option<BitWriter<'_>>,
+) {
+    if eob_run == 0 {
+        return;
+    }
+    let rrrr = (u16::BITS - 1 - eob_run.leading_zeros()) as u8;
+    let sym = rrrr << 4;
+    if let (Some(w), Some(t)) = (bw.as_mut(), table) {
+        w.put_huff(t, sym);
+        if rrrr > 0 {
+            let extra = eob_run - (1u16 << rrrr);
+            w.put_bits(extra, rrrr);
+        }
+    } else {
+        freqs[usize::from(sym)] += 1;
+    }
+}
+
+fn run_progressive_dc_pass(
+    planes: &ImagePlanesF32,
+    comp_blocks: &[Vec<[i16; 64]>],
+    dc_tables: Option<&[HuffmanTable; 2]>,
+    out: Option<&mut Vec<u8>>,
+) -> [[u64; 256]; 2] {
+    let mut dc_freqs = [[0u64; 256]; 2];
+    let mut bw = out.map(BitWriter::new);
+    let mut prev_dc = [0i16; 3];
+    let (yh, yv) = planes.subsampling.luma_factors();
+    let y_stride = planes.mcu_cols * usize::from(yh);
+    let is_gray = matches!(planes.subsampling, ResolvedSubsampling::Gray);
+
+    for mcu_y in 0..planes.mcu_rows {
+        for mcu_x in 0..planes.mcu_cols {
+            for dy in 0..usize::from(yv) {
+                for dx in 0..usize::from(yh) {
+                    let by = mcu_y * usize::from(yv) + dy;
+                    let bx = mcu_x * usize::from(yh) + dx;
+                    let dc = comp_blocks[0][by * y_stride + bx][0];
+                    let diff = dc - prev_dc[0];
+                    prev_dc[0] = dc;
+                    emit_dc(&mut bw, &mut dc_freqs[0], dc_tables.map(|t| &t[0]), diff);
+                }
+            }
+            if !is_gray {
+                let c_idx = mcu_y * planes.mcu_cols + mcu_x;
+                for comp in 1..=2 {
+                    let dc = comp_blocks[comp][c_idx][0];
+                    let diff = dc - prev_dc[comp];
+                    prev_dc[comp] = dc;
+                    emit_dc(&mut bw, &mut dc_freqs[1], dc_tables.map(|t| &t[1]), diff);
+                }
+            }
+        }
+    }
+
+    if let Some(w) = bw {
+        w.flush();
+    }
+    dc_freqs
+}
+
+fn run_progressive_ac_pass(
+    blocks: &[[i16; 64]],
+    stride_blocks: usize,
+    active_cols: usize,
+    active_rows: usize,
+    ss: usize,
+    se: usize,
+    ac_table: Option<&HuffmanTable>,
+    out: Option<&mut Vec<u8>>,
+) -> [u64; 256] {
+    let mut freqs = [0u64; 256];
+    let mut bw = out.map(BitWriter::new);
+    let mut eob_run: u16 = 0;
+
+    for by in 0..active_rows {
+        for bx in 0..active_cols {
+            let block = &blocks[by * stride_blocks + bx];
+            let last_rel = block[ss..=se].iter().rposition(|&c| c != 0);
+            let Some(rel_idx) = last_rel else {
+                eob_run += 1;
+                if eob_run == 32_767 {
+                    emit_eob_run(eob_run, &mut freqs, ac_table, &mut bw);
+                    eob_run = 0;
+                }
+                continue;
+            };
+
+            if eob_run > 0 {
+                emit_eob_run(eob_run, &mut freqs, ac_table, &mut bw);
+                eob_run = 0;
+            }
+
+            let last_nz = ss + rel_idx;
+            let mut zero_run = 0u8;
+            for &coeff in &block[ss..=last_nz] {
+                if coeff == 0 {
+                    zero_run += 1;
+                    continue;
+                }
+                while zero_run >= 16 {
+                    if let (Some(w), Some(t)) = (bw.as_mut(), ac_table) {
+                        w.put_huff(t, 0xF0);
+                    } else {
+                        freqs[0xF0] += 1;
+                    }
+                    zero_run -= 16;
+                }
+                let (ssss, bits) = encode_ssss_and_bits(coeff);
+                let sym = (zero_run << 4) | ssss;
+                if let (Some(w), Some(t)) = (bw.as_mut(), ac_table) {
+                    w.put_huff(t, sym);
+                    w.put_bits(bits, ssss);
+                } else {
+                    freqs[usize::from(sym)] += 1;
+                }
+                zero_run = 0;
+            }
+
+            if last_nz < se {
+                eob_run += 1;
+                if eob_run == 32_767 {
+                    emit_eob_run(eob_run, &mut freqs, ac_table, &mut bw);
+                    eob_run = 0;
+                }
+            }
+        }
+    }
+
+    if eob_run > 0 {
+        emit_eob_run(eob_run, &mut freqs, ac_table, &mut bw);
+    }
+    if let Some(w) = bw {
+        w.flush();
+    }
+    freqs
+}
+
+fn emit_progressive_ac_scan(
+    out: &mut Vec<u8>,
+    comp_id: u8,
+    blocks: &[[i16; 64]],
+    stride_blocks: usize,
+    active_cols: usize,
+    active_rows: usize,
+    ss: u8,
+    se: u8,
+) {
+    let freqs = run_progressive_ac_pass(
+        blocks,
+        stride_blocks,
+        active_cols,
+        active_rows,
+        usize::from(ss),
+        usize::from(se),
+        None,
+        None,
+    );
+    let table = HuffmanTable::from_frequencies(&freqs);
+    write_dht(out, 1, 0, &table);
+    write_sos(out, &[(comp_id, 0, 0)], ss, se, 0, 0);
+    run_progressive_ac_pass(
+        blocks,
+        stride_blocks,
+        active_cols,
+        active_rows,
+        usize::from(ss),
+        usize::from(se),
+        Some(&table),
+        Some(out),
+    );
+}
+
+/// Encodes compliant Progressive JPEG (SOF2) with joint DC + spectral AC scans and `EOBn`.
+pub fn encode_progressive_sof2(
+    out: &mut Vec<u8>,
+    planes: &ImagePlanesF32,
+    comp_blocks: &[Vec<[i16; 64]>],
+) {
+    let is_gray = matches!(planes.subsampling, ResolvedSubsampling::Gray);
+    let dc_freqs = run_progressive_dc_pass(planes, comp_blocks, None, None);
+    let dc_tables = [
+        HuffmanTable::from_frequencies(&dc_freqs[0]),
+        HuffmanTable::from_frequencies(&dc_freqs[1]),
+    ];
+
+    write_dht(out, 0, 0, &dc_tables[0]);
+    if !is_gray {
+        write_dht(out, 0, 1, &dc_tables[1]);
+    }
+    let dc_comps: Vec<(u8, u8, u8)> = if is_gray {
+        vec![(1, 0, 0)]
+    } else {
+        vec![(1, 0, 0), (2, 1, 0), (3, 1, 0)]
+    };
+    write_sos(out, &dc_comps, 0, 0, 0, 0);
+    run_progressive_dc_pass(planes, comp_blocks, Some(&dc_tables), Some(out));
+
+    // Non-interleaved spectral AC scans use actual ceil(comp_w/8) x ceil(comp_h/8) block grids
+    let y_stride = planes.planes[0].padded_width / 8;
+    let y_cols = planes.planes[0].blocks_w();
+    let y_rows = planes.planes[0].blocks_h();
+    emit_progressive_ac_scan(out, 1, &comp_blocks[0], y_stride, y_cols, y_rows, 1, 5);
+
+    if !is_gray {
+        for comp in 1..=2 {
+            let stride = planes.planes[comp].padded_width / 8;
+            let cols = planes.planes[comp].blocks_w();
+            let rows = planes.planes[comp].blocks_h();
+            emit_progressive_ac_scan(
+                out,
+                (comp + 1) as u8,
+                &comp_blocks[comp],
+                stride,
+                cols,
+                rows,
+                1,
+                63,
+            );
+        }
+    }
+
+    emit_progressive_ac_scan(out, 1, &comp_blocks[0], y_stride, y_cols, y_rows, 6, 63);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_merge_enforces_depth_16_kraft_and_no_all_ones() {
+        // Adversarial Fibonacci-exponential skew across all 256 symbols
+        let mut freqs = [0u64; 256];
+        for (i, slot) in freqs.iter_mut().enumerate() {
+            let shift = (i / 8).min(48);
+            *slot = 1u64 << shift;
+        }
+        let tbl = HuffmanTable::from_frequencies(&freqs);
+        assert_eq!(tbl.vals.len(), 256);
+
+        let mut kraft_scaled: u32 = 0;
+        for (sym, &len) in tbl.lens.iter().enumerate() {
+            assert!((1..=16).contains(&len), "invalid code length {len} for sym {sym}");
+            let code = tbl.codes[sym];
+            let all_ones = ((1u32 << len) - 1) as u16;
+            assert_ne!(code, all_ones, "all-1s codeword emitted for sym {sym}");
+            kraft_scaled += 1u32 << (16 - u32::from(len));
+        }
+        assert!(kraft_scaled < (1u32 << 16), "Kraft sum >= 1.0 leaves no phantom slot");
+    }
+}
