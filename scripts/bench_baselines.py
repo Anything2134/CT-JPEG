@@ -55,7 +55,45 @@ def resolve_tools(strict_tools: bool) -> list[EncoderTool]:
 
 
 def run_cmd(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, text=True, capture_output=True, check=check)
+    proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}"
+        )
+    return proc
+
+
+def prepare_reference(
+    bench_bin: str,
+    img_path: Path,
+    ppm_path: Path,
+    tmp_dir: Path,
+) -> tuple[Path, int, int] | None:
+    proc = run_cmd([bench_bin, "export-ppm", str(img_path), str(ppm_path)], check=False)
+    if proc.returncode == 0:
+        dims = proc.stdout.split()
+        return img_path, int(dims[0]), int(dims[1])
+
+    err_msg = proc.stderr.strip() or f"exit {proc.returncode}"
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        print(f"[warn] skipping `{img_path.name}`: {err_msg}", file=sys.stderr)
+        return None
+
+    norm_png = tmp_dir / f"norm_{img_path.stem}.png"
+    with Image.open(img_path) as im:
+        im.convert("RGB").save(norm_png, format="PNG")
+    proc2 = run_cmd([bench_bin, "export-ppm", str(norm_png), str(ppm_path)], check=False)
+    if proc2.returncode != 0:
+        print(
+            f"[warn] skipping `{img_path.name}` after PIL normalize: {proc2.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return None
+    dims = proc2.stdout.split()
+    print(f"[info] normalized legacy TIFF `{img_path.name}` -> RGB PNG", file=sys.stderr)
+    return norm_png, int(dims[0]), int(dims[1])
 
 
 def pchip_slopes(pts: list[tuple[float, float]]) -> list[float]:
@@ -313,8 +351,10 @@ def main() -> int:
 
             for img in images:
                 src_ppm = tmp_dir / "source.ppm"
-                dims = run_cmd([bench_bin, "export-ppm", str(img), str(src_ppm)]).stdout.split()
-                w, h = int(dims[0]), int(dims[1])
+                prep = prepare_reference(bench_bin, img, src_ppm, tmp_dir)
+                if prep is None:
+                    continue
+                ref_img, w, h = prep
                 pixels = w * h
 
                 for tool in tools:
@@ -322,7 +362,7 @@ def main() -> int:
                         continue
                     for q in qualities:
                         out_jpg = tmp_dir / f"{tool.kind}_q{q}.jpg"
-                        ok = encode_image(tool, img, src_ppm, out_jpg, q)
+                        ok = encode_image(tool, ref_img, src_ppm, out_jpg, q)
                         if not ok:
                             ct_implemented = False
                             print("[info] ct-jpeg encoder is in Phase 0 stub mode; logging reference baselines.")
@@ -333,10 +373,10 @@ def main() -> int:
                             verify_cmd.append("--require-djpeg")
                         run_cmd(verify_cmd)
 
-                        cmp_out = run_cmd([bench_bin, "compare", str(img), str(out_jpg)]).stdout
+                        cmp_out = run_cmd([bench_bin, "compare", str(ref_img), str(out_jpg)]).stdout
                         scores = json.loads(cmp_out)
                         cambi_vmaf = (
-                            run_vmaf_cambi(vmaf_bin, bench_bin, img, out_jpg, tmp_dir)
+                            run_vmaf_cambi(vmaf_bin, bench_bin, ref_img, out_jpg, tmp_dir)
                             if vmaf_bin
                             else None
                         )
