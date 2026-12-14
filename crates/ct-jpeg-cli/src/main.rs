@@ -285,17 +285,16 @@ fn main() -> ExitCode {
         }
     }
 
-    match ct_jpeg_core::encode_rgb8(w, h, &raw, &cfg) {
-        Ok(bytes) => {
-            if let Some(out_path) = &cli.output {
-                if let Err(err) = std::fs::write(out_path, &bytes) {
-                    eprintln!("error: failed to write `{}`: {err}", out_path.display());
-                    return ExitCode::FAILURE;
-                }
+    match (ct_jpeg_core::encode_rgb8(w, h, &raw, &cfg), &cli.output) {
+        (Ok(bytes), Some(out_path)) => {
+            if let Err(err) = std::fs::write(out_path, &bytes) {
+                eprintln!("error: failed to write `{}`: {err}", out_path.display());
+                return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }
-        Err(err) => {
+        (Ok(_), None) => ExitCode::SUCCESS,
+        (Err(err), _) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }

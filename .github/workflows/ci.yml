@@ -9,7 +9,7 @@ on:
       max_per_domain:
         description: "Max images per corpus domain for benchmark run"
         required: false
-        default: "4"
+        default: "2"
 
 env:
   CARGO_TERM_COLOR: always
@@ -70,14 +70,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build nasm meson pkg-config clang \
-            libjpeg-turbo-progs libpng-dev zlib1g-dev libraw-bin python3
+            libjpeg-turbo-progs libpng-dev zlib1g-dev libraw-bin python3 xxd
 
       - name: Cache reference encoder & VMAF binaries
         id: cache-tools
         uses: actions/cache@v5
         with:
           path: ~/.local/ct-jpeg-tools
-          key: ct-jpeg-ref-tools-v1-moz4.1.5-vmaf3.0.0-jpegli
+          key: ct-jpeg-ref-tools-v2-moz4.1.5-vmaf3.0.0-jpegli
 
       - name: Build MozJPEG (static cjpeg -> mozcjpeg)
         if: steps.cache-tools.outputs.cache-hit != 'true'
@@ -89,14 +89,15 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DENABLE_SHARED=OFF \
-            -DPNG_SUPPORTED=0
+            -DPNG_SUPPORTED=OFF
           cmake --build mozjpeg-build --target cjpeg-static
           cp mozjpeg-build/cjpeg-static ~/.local/ct-jpeg-tools/bin/mozcjpeg
           chmod +x ~/.local/ct-jpeg-tools/bin/mozcjpeg
 
-      - name: Build Jpegli (cjpegli)
+      - name: Build Jpegli (static cjpegli)
         if: steps.cache-tools.outputs.cache-hit != 'true'
         run: |
+          mkdir -p ~/.local/ct-jpeg-tools/bin /tmp/refbuild
           cd /tmp/refbuild
           git clone --depth 1 --recursive https://github.com/google/jpegli.git
           cmake -S jpegli -B jpegli-build -G Ninja \
@@ -104,10 +105,11 @@ jobs:
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DBUILD_TESTING=OFF \
-            -DJPEGLI_STATIC=ON \
-            -DJPEGLI_ENABLE_JPEGLI_LIBJPEG=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DJPEGLI_ENABLE_BENCHMARK=OFF \
+            -DJPEGLI_ENABLE_MANPAGES=OFF \
             -DJPEGLI_ENABLE_OPENEXR=OFF \
-            -DJPEGLI_ENABLE_DEVTOOLS=OFF
+            -DCMAKE_DISABLE_FIND_PACKAGE_GIF=ON
           cmake --build jpegli-build --target cjpegli
           cp jpegli-build/tools/cjpegli ~/.local/ct-jpeg-tools/bin/cjpegli
           chmod +x ~/.local/ct-jpeg-tools/bin/cjpegli
@@ -115,16 +117,27 @@ jobs:
       - name: Build Netflix VMAF CLI (CAMBI support)
         if: steps.cache-tools.outputs.cache-hit != 'true'
         run: |
+          mkdir -p ~/.local/ct-jpeg-tools/bin /tmp/refbuild
           cd /tmp/refbuild
           git clone --depth 1 --branch v3.0.0 https://github.com/Netflix/vmaf.git
           meson setup vmaf/libvmaf/build vmaf/libvmaf \
             --buildtype=release \
             --default-library=static \
+            -Dbuilt_in_models=false \
             -Denable_tests=false \
             -Denable_docs=false
           ninja -C vmaf/libvmaf/build
           cp vmaf/libvmaf/build/tools/vmaf ~/.local/ct-jpeg-tools/bin/vmaf
           chmod +x ~/.local/ct-jpeg-tools/bin/vmaf
+
+      - name: Verify reference tool binaries
+        env:
+          PATH: "${{ env.HOME }}/.local/ct-jpeg-tools/bin:${{ env.PATH }}"
+        run: |
+          cjpeg -version 2>&1 || true
+          mozcjpeg -version 2>&1 || true
+          cjpegli --help >/dev/null
+          vmaf --version
 
       - name: Build CT-JPEG workspace in release mode
         run: cargo build --release --workspace
@@ -136,7 +149,7 @@ jobs:
         env:
           PATH: "${{ env.HOME }}/.local/ct-jpeg-tools/bin:${{ env.PATH }}"
         run: |
-          MAX_PER_DOM="${{ github.event.inputs.max_per_domain || '4' }}"
+          MAX_PER_DOM="${{ github.event.inputs.max_per_domain || '2' }}"
           echo "Running corpus benchmark (max images per domain: ${MAX_PER_DOM})"
           python3 scripts/bench_baselines.py \
             --bench-bin target/release/ct-jpeg-bench \
@@ -154,4 +167,3 @@ jobs:
         with:
           name: ct-jpeg-metrology-report
           path: bench_out/
-

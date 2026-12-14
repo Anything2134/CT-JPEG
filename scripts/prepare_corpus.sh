@@ -21,19 +21,20 @@ count=0
 for raw_file in "$RAW_DIR"/*.arw "$RAW_DIR"/*.dng; do
   base="$(basename "$raw_file")"
   stem="${base%.*}"
-  # Safe normalized filename for cross-platform shell invocations
   safe_stem="$(printf '%s' "$stem" | tr -cs 'A-Za-z0-9._-' '_')"
   target="$OUT_DIR/${safe_stem}.tif"
   if [[ -f "$target" ]]; then
     continue
   fi
-  echo "Developing 16-bit sRGB TIFF from: $base"
-  # -6: 16-bit, -T: TIFF, -w: camera WB, -o 1: sRGB, -q 3: AHD demosaic, -W: no auto-brighten
-  dcraw_emu -6 -T -w -o 1 -q 3 -W -Z "$target" "$raw_file" 2>/dev/null || {
-    dcraw_emu -6 -T -w -o 1 -q 3 -W "$raw_file"
-    mv "${raw_file}.tiff" "$target" 2>/dev/null || mv "${raw_file}.tif" "$target"
-  }
-  count=$((count + 1))
+  echo "Developing 16-bit half-size sRGB TIFF from: $base"
+  # -6: 16-bit, -T: TIFF, -w: camera WB, -o 1: sRGB, -h: half-size RGGB, -W: no auto-brighten, -Z -: stdout
+  if dcraw_emu -6 -T -w -o 1 -h -W -Z - "$raw_file" > "${target}.tmp"; then
+    mv "${target}.tmp" "$target"
+    count=$((count + 1))
+  else
+    rm -f "${target}.tmp"
+    echo "warn: failed to decode $base" >&2
+  fi
 done
 
 echo "Prepared $count RAW asset(s) in $OUT_DIR."
