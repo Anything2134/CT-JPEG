@@ -214,7 +214,7 @@ def run_vmaf_cambi(
     out_json = tmp_dir / "vmaf.json"
     run_cmd([bench_bin, "export-y4m", str(ref_img), str(ref_y4m)])
     run_cmd([bench_bin, "export-y4m", str(dist_img), str(dist_y4m)])
-    run_cmd(
+    proc = run_cmd(
         [
             vmaf_bin,
             "--reference",
@@ -227,8 +227,16 @@ def run_vmaf_cambi(
             "--json",
             "--output",
             str(out_json),
-        ]
+        ],
+        check=False,
     )
+    if proc.returncode != 0:
+        print(
+            f"[warn] vmaf cambi skipped for `{ref_img.name}` (exit {proc.returncode}): "
+            f"{proc.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return None
     payload = json.loads(out_json.read_text(encoding="utf-8"))
     frames = payload.get("frames", [])
     if frames:
@@ -373,6 +381,7 @@ def main() -> int:
                 ref_img, w, h = prep
                 pixels = w * h
                 processed += 1
+                print(f"[run] {dom_id} -> {img.name} ({w}x{h})", flush=True)
 
                 for tool in tools:
                     if tool.kind == "ct-jpeg" and not ct_implemented:
@@ -382,7 +391,7 @@ def main() -> int:
                         ok = encode_image(tool, ref_img, src_ppm, out_jpg, q)
                         if not ok:
                             ct_implemented = False
-                            print("[info] ct-jpeg encoder is in Phase 0 stub mode; logging reference baselines.")
+                            print("[info] ct-jpeg encoder is in Phase 0 stub mode; logging reference baselines.", flush=True)
                             break
 
                         verify_cmd = [bench_bin, "verify", str(out_jpg), "--width", str(w), "--height", str(h)]
