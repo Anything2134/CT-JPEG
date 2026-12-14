@@ -607,7 +607,11 @@ pub fn encode_progressive_sof2(
         }
     }
 
-    let y_scan_high = AcScanView { ss: 6, se: 63, ..y_scan_low };
+    let y_scan_high = AcScanView {
+        ss: 6,
+        se: 63,
+        ..y_scan_low
+    };
     emit_progressive_ac_scan(out, &y_scan_high);
 }
 
