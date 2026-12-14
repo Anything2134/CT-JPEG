@@ -16,7 +16,9 @@ pub enum ConformanceError {
     JpegDecoder(String),
     #[error("libjpeg-turbo djpeg failed: {0}")]
     LibjpegTurbo(String),
-    #[error("decoded dimension mismatch in {decoder}: expected {exp_w}x{exp_h}, got {got_w}x{got_h}")]
+    #[error(
+        "decoded dimension mismatch in {decoder}: expected {exp_w}x{exp_h}, got {got_w}x{got_h}"
+    )]
     DimensionMismatch {
         decoder: &'static str,
         exp_w: u16,
@@ -140,7 +142,10 @@ pub fn verify_jpeg_decoders(
 }
 
 /// Enforces bit-exact SHA-256 equivalence between single-thread and multi-thread outputs.
-pub fn assert_thread_determinism(single_thread: &[u8], multi_thread: &[u8]) -> Result<String, ConformanceError> {
+pub fn assert_thread_determinism(
+    single_thread: &[u8],
+    multi_thread: &[u8],
+) -> Result<String, ConformanceError> {
     let h1 = sha256_hex(single_thread);
     let hn = sha256_hex(multi_thread);
     if h1 != hn {

@@ -2,7 +2,7 @@ mod conformance;
 mod metrics;
 
 use std::io::{Cursor, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -10,7 +10,10 @@ use image::ImageEncoder;
 use image::codecs::jpeg::JpegEncoder;
 
 #[derive(Debug, Parser)]
-#[command(name = "ct-jpeg-bench", about = "CT-JPEG Metrology & Conformance Harness")]
+#[command(
+    name = "ct-jpeg-bench",
+    about = "CT-JPEG Metrology & Conformance Harness"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: BenchCmd,
@@ -40,15 +43,9 @@ enum BenchCmd {
         require_djpeg: bool,
     },
     /// Exports any supported image (PNG/TIFF/JPEG) to tightly packed binary P6 PPM.
-    ExportPpm {
-        input: PathBuf,
-        output: PathBuf,
-    },
+    ExportPpm { input: PathBuf, output: PathBuf },
     /// Exports any supported image to even-padded YUV4MPEG2 (BT.709 4:2:0) for `vmaf --feature cambi`.
-    ExportY4m {
-        input: PathBuf,
-        output: PathBuf,
-    },
+    ExportY4m { input: PathBuf, output: PathBuf },
 }
 
 fn make_synthetic_gradient_and_edges(width: u32, height: u32) -> Vec<u8> {
@@ -81,14 +78,14 @@ fn encode_reference_baseline_jpeg(rgb: &[u8], width: u32, height: u32, quality: 
     out
 }
 
-fn write_ppm_p6(path: &PathBuf, rgb: &[u8], width: u32, height: u32) -> std::io::Result<()> {
+fn write_ppm_p6(path: &Path, rgb: &[u8], width: u32, height: u32) -> std::io::Result<()> {
     let mut file = std::fs::File::create(path)?;
     write!(file, "P6\n{width} {height}\n255\n")?;
     file.write_all(rgb)?;
     Ok(())
 }
 
-fn write_y4m_bt709_420(path: &PathBuf, rgb: &[u8], width: u32, height: u32) -> std::io::Result<()> {
+fn write_y4m_bt709_420(path: &Path, rgb: &[u8], width: u32, height: u32) -> std::io::Result<()> {
     let w = width as usize;
     let h = height as usize;
     let wp = w + (w % 2);

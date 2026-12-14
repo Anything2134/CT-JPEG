@@ -77,8 +77,12 @@ pub fn evaluate_rgb8(
         width as usize,
         height as usize,
     );
-    let b_res = butteraugli(r_img.as_ref(), d_img.as_ref(), &ButteraugliParams::default())
-        .map_err(|e| MetricError::Butteraugli(format!("{e:?}")))?;
+    let b_res = butteraugli(
+        r_img.as_ref(),
+        d_img.as_ref(),
+        &ButteraugliParams::default(),
+    )
+    .map_err(|e| MetricError::Butteraugli(format!("{e:?}")))?;
 
     let stride = (width as usize) * 3;
     let src_slice = PixelSlice::new(
@@ -102,7 +106,8 @@ pub fn evaluate_rgb8(
 
     let (mean_ciede2000, p95_ciede2000) = compute_ciede2000_stats(reference_rgb, distorted_rgb);
     let cambi_proxy_ref = estimate_cambi_proxy_rgb8(reference_rgb, width as usize, height as usize);
-    let cambi_proxy_dist = estimate_cambi_proxy_rgb8(distorted_rgb, width as usize, height as usize);
+    let cambi_proxy_dist =
+        estimate_cambi_proxy_rgb8(distorted_rgb, width as usize, height as usize);
 
     Ok(PerceptualScores {
         butteraugli: b_res.score,
@@ -230,8 +235,7 @@ pub fn ciede2000_lab(lab1: (f64, f64, f64), lab2: (f64, f64, f64)) -> f64 {
     let l_barp = 0.5 * (l1 + l2);
     let c_barp = 0.5 * (c1p + c2p);
 
-    let t = 1.0
-        - 0.17 * (h_barp - 30.0).to_radians().cos()
+    let t = 1.0 - 0.17 * (h_barp - 30.0).to_radians().cos()
         + 0.24 * (2.0 * h_barp).to_radians().cos()
         + 0.32 * (3.0 * h_barp + 6.0).to_radians().cos()
         - 0.20 * (4.0 * h_barp - 63.0).to_radians().cos();
@@ -329,7 +333,7 @@ pub fn bd_rate(anchor: &[(f64, f64)], test: &[(f64, f64)]) -> Result<f64, Metric
     let b = prep(test)?;
     let low = a[0].0.max(b[0].0);
     let high = a[a.len() - 1].0.min(b[b.len() - 1].0);
-    if !(high > low) {
+    if high <= low {
         return Err(MetricError::InsufficientOverlap);
     }
 
@@ -405,7 +409,7 @@ fn integrate_pchip(pts: &[(f64, f64)], low: f64, high: f64) -> f64 {
         let x1 = pts[i + 1].0;
         let seg_low = low.max(x0);
         let seg_high = high.min(x1);
-        if !(seg_high > seg_low) {
+        if seg_high <= seg_low {
             continue;
         }
         let h = x1 - x0;

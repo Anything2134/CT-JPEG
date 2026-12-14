@@ -130,7 +130,10 @@ impl ClockReading {
 
     #[inline]
     fn unit_label() -> &'static str {
-        #[cfg(all(feature = "hw-cycles", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            feature = "hw-cycles",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
         {
             return "hw_ticks";
         }
@@ -270,12 +273,12 @@ fn compute_median(sorted: &[u64]) -> u64 {
     if n == 0 {
         return 0;
     }
-    if n % 2 == 1 {
+    if (n & 1) == 1 {
         sorted[n / 2]
     } else {
         let a = sorted[(n / 2) - 1];
         let b = sorted[n / 2];
-        a / 2 + b / 2 + ((a % 2 + b % 2) / 2)
+        a / 2 + b / 2 + (((a & 1) + (b & 1)) / 2)
     }
 }
 

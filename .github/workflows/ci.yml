@@ -9,7 +9,7 @@ on:
       max_per_domain:
         description: "Max images per corpus domain for benchmark run"
         required: false
-        default: "6"
+        default: "4"
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -74,7 +74,7 @@ jobs:
 
       - name: Cache reference encoder & VMAF binaries
         id: cache-tools
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.local/ct-jpeg-tools
           key: ct-jpeg-ref-tools-v1-moz4.1.5-vmaf3.0.0-jpegli
@@ -137,6 +137,7 @@ jobs:
           PATH: "${{ env.HOME }}/.local/ct-jpeg-tools/bin:${{ env.PATH }}"
         run: |
           MAX_PER_DOM="${{ github.event.inputs.max_per_domain || '4' }}"
+          echo "Running corpus benchmark (max images per domain: ${MAX_PER_DOM})"
           python3 scripts/bench_baselines.py \
             --bench-bin target/release/ct-jpeg-bench \
             --max-per-domain "$MAX_PER_DOM" \
@@ -149,7 +150,7 @@ jobs:
 
       - name: Upload benchmark JSON & Markdown artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ct-jpeg-metrology-report
           path: bench_out/

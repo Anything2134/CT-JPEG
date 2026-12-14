@@ -294,9 +294,8 @@ pub fn plan_pipeline(
     };
 
     let mut profiler = Profiler::new(config.profile);
-    let (mcu_cols, mcu_rows) = profiler.measure(Stage::Analyze, || {
-        (width.div_ceil(8), height.div_ceil(8))
-    });
+    let (mcu_cols, mcu_rows) =
+        profiler.measure(Stage::Analyze, || (width.div_ceil(8), height.div_ceil(8)));
 
     Ok(PipelinePlan {
         width,

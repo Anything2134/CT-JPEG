@@ -1,10 +1,11 @@
-
 [package]
 name = "ct-jpeg-bench"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+authors.workspace = true
 description = "Perceptual metrology, BD-rate, and decoder conformance suite for CT-JPEG"
 
 [dependencies]

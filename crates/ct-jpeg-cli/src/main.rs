@@ -221,7 +221,7 @@ fn build_config(cli: &Cli) -> EncoderConfig {
         subsampling: cli.subsampling.into(),
         colorspace: cli.colorspace.into(),
         metadata: cli.metadata.into(),
-        progressive: !cli.baseline,
+        progressive: cli.progressive || !cli.baseline,
         sharp_yuv: matches!(cli.sharp_yuv, CliOnOff::On),
         source_repair_auto: matches!(cli.source_repair, CliSourceRepair::Auto),
         hdr_gainmap: cli.hdr_gainmap,
@@ -249,7 +249,10 @@ fn main() -> ExitCode {
     let img = match image::open(&cli.input) {
         Ok(i) => i.to_rgb8(),
         Err(err) => {
-            eprintln!("error: failed to read input `{}`: {err}", cli.input.display());
+            eprintln!(
+                "error: failed to read input `{}`: {err}",
+                cli.input.display()
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -305,7 +308,10 @@ mod tests {
 
     #[test]
     fn parses_target_metric_variants() {
-        assert_eq!(parse_target_metric("ssimu2:82.5"), Ok(TargetMetric::Ssimu2(82.5)));
+        assert_eq!(
+            parse_target_metric("ssimu2:82.5"),
+            Ok(TargetMetric::Ssimu2(82.5))
+        );
         assert_eq!(
             parse_target_metric("butteraugli:1.25"),
             Ok(TargetMetric::Butteraugli(1.25))
