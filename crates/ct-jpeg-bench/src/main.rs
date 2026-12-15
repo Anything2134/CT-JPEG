@@ -453,4 +453,73 @@ mod tests {
         assert!(out16.jpeg.windows(12).any(|w| w == b"ICC_PROFILE "));
         assert!(out16.jpeg.windows(6).any(|w| w == b"Exif  "));
     }
+    #[test]
+    fn phase2_deringing_and_gradient_dithering_preserve_quality_and_determinism() {
+        let (w, h) = (64u32, 64u32);
+        let mut ui_rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if ((x / 8) + (y / 8)).is_multiple_of(2) && (x % 8) >= 2 && (x % 8) <= 5 {
+                    ui_rgb.extend_from_slice(&[255, 255, 255]);
+                } else {
+                    ui_rgb.extend_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        let cfg_no_dr = ct_jpeg_core::EncoderConfig {
+            quality: ct_jpeg_core::QualitySpec::Quality(75.0),
+            deringing_strength: 0.0,
+            tune: ct_jpeg_core::TuneProfile::Text,
+            threads: 1,
+            ..Default::default()
+        };
+        let cfg_dr = ct_jpeg_core::EncoderConfig {
+            deringing_strength: 1.0,
+            ..cfg_no_dr.clone()
+        };
+        let cfg_dr_4t = ct_jpeg_core::EncoderConfig {
+            threads: 4,
+            ..cfg_dr.clone()
+        };
+
+        let j_no = ct_jpeg_core::encode_rgb8(w, h, &ui_rgb, &cfg_no_dr).expect("no-dr encode");
+        let j_dr = ct_jpeg_core::encode_rgb8(w, h, &ui_rgb, &cfg_dr).expect("dr encode");
+        let j_dr4 = ct_jpeg_core::encode_rgb8(w, h, &ui_rgb, &cfg_dr_4t).expect("dr 4t encode");
+        conformance::assert_thread_determinism(&j_dr, &j_dr4).expect("phase 2 determinism");
+        conformance::verify_jpeg_decoders(&j_dr, w as u16, h as u16, false).expect("dr decode");
+
+        let mut d_no = zune_jpeg::JpegDecoder::new(Cursor::new(&j_no));
+        let mut d_dr = zune_jpeg::JpegDecoder::new(Cursor::new(&j_dr));
+        let px_no = d_no.decode().expect("no decode");
+        let px_dr = d_dr.decode().expect("dr decode");
+        let s_no = metrics::evaluate_rgb8(&ui_rgb, &px_no, w, h).expect("m1");
+        let s_dr = metrics::evaluate_rgb8(&ui_rgb, &px_dr, w, h).expect("m2");
+        assert!(
+            s_dr.butteraugli <= s_no.butteraugli + 0.05 && s_dr.ssimulacra2 >= s_no.ssimulacra2,
+            "deringing check: dr=({:.3}, {:.2}) vs no_dr=({:.3}, {:.2})",
+            s_dr.butteraugli,
+            s_dr.ssimulacra2,
+            s_no.butteraugli,
+            s_no.ssimulacra2
+        );
+
+        let mut dark16 = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x * 240 + y * 120) as u16).min(12_000);
+                dark16.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let cfg_dark = ct_jpeg_core::EncoderConfig {
+            quality: ct_jpeg_core::QualitySpec::Quality(75.0),
+            tune: ct_jpeg_core::TuneProfile::Art,
+            ..Default::default()
+        };
+        let empty_meta = ct_jpeg_core::MetadataPayload::default();
+        let j_dark_res =
+            ct_jpeg_core::encode_rgb16_with_options(w, h, &dark16, &cfg_dark, &empty_meta);
+        let j_dark = j_dark_res.expect("dark16 encode");
+        conformance::verify_jpeg_decoders(&j_dark.jpeg, w as u16, h as u16, false)
+            .expect("dark16 decode");
+    }
 }

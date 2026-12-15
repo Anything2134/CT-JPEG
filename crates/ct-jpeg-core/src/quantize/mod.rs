@@ -1,4 +1,8 @@
-//! Calibrated independent Y, Cb, Cr quantization tables and T.81 bounds enforcement.
+//! Calibrated independent Y, Cb, Cr quantization tables, Adaptive Zero-Bias,
+//! and DCT Overshoot Deringing with strict T.81 bounds enforcement.
+
+pub mod deadzone;
+pub mod deringing;
 
 /// Standard ITU-T T.81 Table A.1 natural-order index (`row * 8 + col`) for zigzag position `k`.
 pub const ZIGZAG_TO_NATURAL: [usize; 64] = [

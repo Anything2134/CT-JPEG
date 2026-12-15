@@ -16,6 +16,7 @@ pub mod psycho;
 pub mod quantize;
 pub mod transform;
 
+use analyze::{BlockAnalysis, analyze_plane_blocks, chroma_block_analysis};
 use color::{
     ImagePlanesF32, PlaneF32, ResolvedSubsampling, gray_f32_to_planes, planar_srgb_to_ycbcr_planes,
     resolve_subsampling, unpack_rgb_f32_to_planar, unpack_rgb8_to_planar, unpack_rgb16_to_planar,
@@ -24,7 +25,10 @@ pub use container::MetadataPayload;
 use container::{write_dqt, write_eoi, write_metadata, write_sof, write_soi_and_jfif};
 use entropy::{encode_baseline_sof0, encode_progressive_sof2};
 use prof::{Profiler, Stage, StageReport};
-use quantize::{build_quant_tables, quantize_block_zigzag};
+use psycho::{apply_sub_lsb_gradient_dither, gradient_dither_amplitude};
+use quantize::build_quant_tables;
+use quantize::deadzone::{compute_deadzone_bias, quantize_block_deadzone};
+use quantize::deringing::apply_overshoot_deringing;
 use rayon::prelude::*;
 use thiserror::Error;
 use transform::fdct_8x8;
@@ -327,7 +331,19 @@ pub fn plan_pipeline(
     })
 }
 
-fn fdct_and_quantize_plane(plane: &PlaneF32, qtable: &[u16; 64]) -> Vec<[i16; 64]> {
+struct PlaneEncodeParams<'a> {
+    comp_id: u8,
+    is_chroma: bool,
+    qtable: &'a [u16; 64],
+    y_analysis: &'a [BlockAnalysis],
+    y_stride_blocks: usize,
+    subsampling: ResolvedSubsampling,
+    dither_amp: f32,
+    deringing_strength: f32,
+    tune: TuneProfile,
+}
+
+fn process_plane_blocks(plane: &PlaneF32, params: &PlaneEncodeParams<'_>) -> Vec<[i16; 64]> {
     let bx_count = plane.padded_width / 8;
     let by_count = plane.padded_height / 8;
     let total_blocks = bx_count * by_count;
@@ -338,9 +354,39 @@ fn fdct_and_quantize_plane(plane: &PlaneF32, qtable: &[u16; 64]) -> Vec<[i16; 64
         .enumerate()
         .for_each(|(by, row_blocks)| {
             for (bx, dst) in row_blocks.iter_mut().enumerate() {
-                let spatial = plane.extract_block_shifted(bx, by);
+                let analysis = if params.is_chroma {
+                    chroma_block_analysis(
+                        params.y_analysis,
+                        params.y_stride_blocks,
+                        bx,
+                        by,
+                        params.subsampling,
+                    )
+                } else {
+                    params.y_analysis[by * bx_count + bx]
+                };
+
+                let mut spatial = plane.extract_block_shifted(bx, by);
+                if analysis.is_gradient && params.dither_amp > 0.0 {
+                    apply_sub_lsb_gradient_dither(
+                        &mut spatial,
+                        params.comp_id,
+                        bx,
+                        by,
+                        params.dither_amp,
+                    );
+                }
+                if !params.is_chroma && analysis.is_overshoot_candidate {
+                    apply_overshoot_deringing(
+                        &mut spatial,
+                        params.qtable,
+                        params.deringing_strength,
+                    );
+                }
+
                 let dct = fdct_8x8(&spatial);
-                *dst = quantize_block_zigzag(&dct, qtable);
+                let dz = compute_deadzone_bias(&analysis, params.is_chroma, params.tune);
+                *dst = quantize_block_deadzone(&dct, params.qtable, &dz);
             }
         });
     blocks
@@ -364,15 +410,46 @@ fn encode_planes_internal(
     meta: &MetadataPayload,
     mut profiler: Profiler,
 ) -> Result<EncodeOutput, EncodeError> {
+    let y_stride_blocks = planes.planes[0].padded_width / 8;
+    let y_analysis = profiler.measure(Stage::Analyze, || {
+        run_in_pool(config.threads, || {
+            analyze_plane_blocks(&planes.planes[0], config)
+        })
+    })?;
+
     let qtables = build_quant_tables(effective_distance);
+    let dither_amp = gradient_dither_amplitude(effective_distance, config.tune);
     let comp_blocks = profiler.measure(Stage::Fdct, || {
         run_in_pool(config.threads, || {
-            let y_blocks = fdct_and_quantize_plane(&planes.planes[0], &qtables.y);
+            let y_params = PlaneEncodeParams {
+                comp_id: 0,
+                is_chroma: false,
+                qtable: &qtables.y,
+                y_analysis: &y_analysis,
+                y_stride_blocks,
+                subsampling: planes.subsampling,
+                dither_amp,
+                deringing_strength: config.deringing_strength,
+                tune: config.tune,
+            };
+            let y_blocks = process_plane_blocks(&planes.planes[0], &y_params);
             if matches!(planes.subsampling, ResolvedSubsampling::Gray) {
                 vec![y_blocks]
             } else {
-                let cb_blocks = fdct_and_quantize_plane(&planes.planes[1], &qtables.cb);
-                let cr_blocks = fdct_and_quantize_plane(&planes.planes[2], &qtables.cr);
+                let cb_params = PlaneEncodeParams {
+                    comp_id: 1,
+                    is_chroma: true,
+                    qtable: &qtables.cb,
+                    deringing_strength: 0.0,
+                    ..y_params
+                };
+                let cr_params = PlaneEncodeParams {
+                    comp_id: 2,
+                    qtable: &qtables.cr,
+                    ..cb_params
+                };
+                let cb_blocks = process_plane_blocks(&planes.planes[1], &cb_params);
+                let cr_blocks = process_plane_blocks(&planes.planes[2], &cr_params);
                 vec![y_blocks, cb_blocks, cr_blocks]
             }
         })
