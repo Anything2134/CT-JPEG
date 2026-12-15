@@ -574,7 +574,8 @@ fn emit_progressive_dc_refine(
                             for dx in 0..usize::from(yh) {
                                 let by = mcu_y * usize::from(yv) + dy;
                                 let bx = mcu_x * usize::from(yh) + dx;
-                                let bit = ((comp_blocks[0][by * y_stride + bx][0] >> al) & 1) as u16;
+                                let bit =
+                                    ((comp_blocks[0][by * y_stride + bx][0] >> al) & 1) as u16;
                                 bw.put_bits(bit, 1);
                             }
                         }
@@ -618,7 +619,7 @@ fn run_progressive_ac_first_pass(
     #[inline]
     fn scaled_al(c: i16, al: u8) -> i16 {
         if c >= 0 {
-            (c >> al) as i16
+            c >> al
         } else {
             -(((-i32::from(c)) >> al) as i16)
         }
@@ -627,9 +628,7 @@ fn run_progressive_ac_first_pass(
     for by in 0..scan.active_rows {
         for bx in 0..scan.active_cols {
             let block = &scan.blocks[by * scan.stride_blocks + bx];
-            let last_rel = block[ss..=se]
-                .iter()
-                .rposition(|&c| scaled_al(c, al) != 0);
+            let last_rel = block[ss..=se].iter().rposition(|&c| scaled_al(c, al) != 0);
             let Some(rel_idx) = last_rel else {
                 eob_run += 1;
                 if eob_run == 32_767 {
@@ -716,7 +715,7 @@ fn run_progressive_ac_refine_pass(
     }
     #[inline]
     fn ref_bit(c: i16, al: u8) -> u16 {
-        ((c.unsigned_abs() >> al) & 1)
+        (c.unsigned_abs() >> al) & 1
     }
 
     for by in 0..scan.active_rows {
@@ -845,8 +844,14 @@ pub fn encode_progressive_script(
     for spec in script {
         if spec.ss == 0 && spec.se == 0 {
             if spec.ah == 0 {
-                let freqs =
-                    run_progressive_dc_first_pass(planes, comp_blocks, &spec.comps, spec.al, None, None);
+                let freqs = run_progressive_dc_first_pass(
+                    planes,
+                    comp_blocks,
+                    &spec.comps,
+                    spec.al,
+                    None,
+                    None,
+                );
                 let mut tables = [
                     HuffmanTable::from_frequencies(&freqs[0]),
                     HuffmanTable::from_frequencies(&freqs[1]),

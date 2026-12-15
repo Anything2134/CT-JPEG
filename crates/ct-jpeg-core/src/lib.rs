@@ -734,8 +734,7 @@ fn encode_planes_internal(
         })?;
     }
 
-    let comp_blocks: Vec<Vec<[i16; 64]>> =
-        pass_results.into_iter().map(|r| r.blocks).collect();
+    let comp_blocks: Vec<Vec<[i16; 64]>> = pass_results.into_iter().map(|r| r.blocks).collect();
 
     let mut jpeg = Vec::with_capacity((planes.width as usize * planes.height as usize) / 4 + 1024);
     write_soi_and_jfif(&mut jpeg);

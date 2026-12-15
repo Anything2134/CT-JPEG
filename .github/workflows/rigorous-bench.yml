@@ -1,0 +1,95 @@
+name: CT-JPEG Rigorous Multi-Speed & CVVDP Benchmark (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_per_domain:
+        description: "Max images per corpus domain (0 = ALL images)"
+        required: false
+        default: "0"
+      cvvdp_max_per_domain:
+        description: "Max images per domain scored with CVVDP (0 = ALL)"
+        required: false
+        default: "4"
+      speeds:
+        description: "Comma-separated CT-JPEG --speed tiers to benchmark"
+        required: false
+        default: "8,4,1"
+      enable_cvvdp:
+        description: "Install CPU PyTorch + cvvdp (AGPL-3.0 external tool) for JOD scoring"
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  rigorous-metrology:
+    name: Full Corpus + Multi-Speed + Timing/RSS + CVVDP
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system tools & RAW decoder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libjpeg-turbo-progs libraw-bin python3 python3-venv python3-pil
+
+      - name: Restore cached reference encoders & VMAF CLI
+        uses: actions/cache@v5
+        with:
+          path: ~/.local/ct-jpeg-tools
+          key: ct-jpeg-ref-tools-v2-moz4.1.5-vmaf3.0.0-jpegli
+
+      - name: Add reference tools to PATH
+        run: echo "$HOME/.local/ct-jpeg-tools/bin" >> "$GITHUB_PATH"
+
+      - name: Setup isolated Python venv for CVVDP (CPU-only PyTorch)
+        if: inputs.enable_cvvdp
+        run: |
+          python3 -m venv ~/.local/cvvdp-venv
+          ~/.local/cvvdp-venv/bin/pip install --upgrade pip
+          ~/.local/cvvdp-venv/bin/pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          ~/.local/cvvdp-venv/bin/pip install --no-cache-dir pillow cvvdp
+
+      - name: Build CT-JPEG workspace in release mode
+        run: cargo build --release --workspace
+
+      - name: Prepare 16-bit TIFFs from RAW corpus
+        run: bash scripts/prepare_corpus.sh
+
+      - name: Run rigorous multi-speed benchmark
+        run: |
+          PY_BIN="python3"
+          EXTRA_ARGS=""
+          if [ "${{ inputs.enable_cvvdp }}" = "true" ]; then
+            PY_BIN="$HOME/.local/cvvdp-venv/bin/python"
+          else
+            EXTRA_ARGS="--disable-cvvdp"
+          fi
+          "$PY_BIN" scripts/bench_rigorous.py \
+            --bench-bin target/release/ct-jpeg-bench \
+            --speeds "${{ inputs.speeds }}" \
+            --max-per-domain "${{ inputs.max_per_domain }}" \
+            --cvvdp-max-per-domain "${{ inputs.cvvdp_max_per_domain }}" \
+            --require-djpeg \
+            --out-dir bench_rigorous_out \
+            $EXTRA_ARGS
+
+      - name: Publish rigorous summary to GitHub Actions UI
+        if: always() && hashFiles('bench_rigorous_out/rigorous_summary.md') != ''
+        run: cat bench_rigorous_out/rigorous_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload rigorous JSON & Markdown artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ct-jpeg-rigorous-metrology-report
+          path: bench_rigorous_out/
