@@ -115,7 +115,7 @@ pub fn analyze_block(
     let mut j_xy = 0.0f32;
     let mut grad_sum = 0.0f32;
     let mut grad_max = 0.0f32;
-    let inv16 = 1.0 / 16.0;
+    let inv32 = 1.0 / 32.0;
 
     for dy in 0..8isize {
         let py = (y0 as isize) + dy;
@@ -131,9 +131,9 @@ pub fn analyze_block(
             let p22 = sample_clamped(y_plane, px + 1, py + 1);
 
             let gx =
-                (-3.0 * p00 + 3.0 * p20 - 10.0 * p01 + 10.0 * p21 - 3.0 * p02 + 3.0 * p22) * inv16;
+                (-3.0 * p00 + 3.0 * p20 - 10.0 * p01 + 10.0 * p21 - 3.0 * p02 + 3.0 * p22) * inv32;
             let gy =
-                (-3.0 * p00 - 10.0 * p10 - 3.0 * p20 + 3.0 * p02 + 10.0 * p12 + 3.0 * p22) * inv16;
+                (-3.0 * p00 - 10.0 * p10 - 3.0 * p20 + 3.0 * p02 + 10.0 * p12 + 3.0 * p22) * inv32;
 
             j_xx += gx * gx;
             j_yy += gy * gy;
@@ -156,13 +156,13 @@ pub fn analyze_block(
 
     // Detect asymmetric sharp edges (flat quadrant next to busy edge) and coherent linear strokes
     let quadrant_asymmetry = var_max > 5.0 * var_min + 36.0 && var_min < 18.0;
-    let strong_line = dir_coherency > 0.55 && mean_grad > 2.5;
+    let strong_line = dir_coherency > 0.55 && (grad_max > 9.0 || mean_grad > 5.0);
     let is_edge_protected = quadrant_asymmetry || strong_line;
 
     // Detect smooth low-slope tonal ramps (sky/shadow gradients prone to CAMBI banding)
     let is_gradient = !is_edge_protected
-        && (0.08..=5.0).contains(&mean_grad)
-        && grad_max <= 15.0
+        && (0.08..=4.5).contains(&mean_grad)
+        && grad_max <= 8.5
         && var_min <= 28.0
         && var_full <= 140.0;
 
