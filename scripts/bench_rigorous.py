@@ -102,13 +102,23 @@ def resolve_rigorous_encoders(speeds: list[int]) -> list[RigorousEncoder]:
 
 class CvvdpEvaluator:
     def __init__(self, display_name: str = "standard_4k") -> None:
+        import numpy as np  # type: ignore[import-not-found]
         import pycvvdp  # type: ignore[import-not-found]
 
+        self._np = np
         self._pycvvdp = pycvvdp
         self._metric = pycvvdp.cvvdp(display_name=display_name)
 
-    def predict_jod(self, ref_img: Path, dist_img: Path, tmp_dir: Path) -> float:
-        # Ensure PNG/JPG input for pycvvdp.load_image_as_array when source is TIFF
+    def _ensure_hwc_rgb(self, arr: Any) -> Any:
+        if arr.ndim == 2:
+            return self._np.stack([arr, arr, arr], axis=-1)
+        if arr.ndim == 3 and arr.shape[2] == 1:
+            return self._np.repeat(arr, 3, axis=2)
+        if arr.ndim == 3 and arr.shape[2] == 4:
+            return arr[:, :, :3]
+        return arr
+
+    def predict_jod(self, ref_img: Path, dist_img: Path, tmp_dir: Path) -> float | None:
         ref_for_cvvdp = ref_img
         if ref_img.suffix.lower() in (".tif", ".tiff"):
             from PIL import Image  # type: ignore[import-not-found]
@@ -118,12 +128,16 @@ class CvvdpEvaluator:
                 im.convert("RGB").save(ref_png, format="PNG")
             ref_for_cvvdp = ref_png
 
-        arr_ref = self._pycvvdp.load_image_as_array(str(ref_for_cvvdp))
-        arr_test = self._pycvvdp.load_image_as_array(str(dist_img))
-        jod, _stats = self._metric.predict(arr_test, arr_ref, dim_order="HWC")
-        if hasattr(jod, "item"):
-            return float(jod.item())
-        return float(jod)
+        try:
+            arr_ref = self._ensure_hwc_rgb(self._pycvvdp.load_image_as_array(str(ref_for_cvvdp)))
+            arr_test = self._ensure_hwc_rgb(self._pycvvdp.load_image_as_array(str(dist_img)))
+            jod, _stats = self._metric.predict(arr_test, arr_ref, dim_order="HWC")
+            if hasattr(jod, "item"):
+                return float(jod.item())
+            return float(jod)
+        except Exception as exc:
+            print(f"[warn] cvvdp skipped for `{dist_img.name}`: {exc}", file=sys.stderr)
+            return None
 
 
 def encode_timed(
