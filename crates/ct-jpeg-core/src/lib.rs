@@ -662,12 +662,13 @@ fn encode_planes_internal(
                         ac_bias: config.ac_bias,
                         tune: config.tune,
                     };
-                    if let Some(y_dcts) = pass_results[0].dcts.as_deref() {
+                    let pr0 = &mut pass_results[0];
+                    if let Some(y_dcts) = pr0.dcts.as_deref() {
                         requantize_ac_with_empirical_rates(
                             y_dcts,
-                            &pass_results[0].analyses,
+                            &pr0.analyses,
                             &y_cfg,
-                            &mut pass_results[0].blocks,
+                            &mut pr0.blocks,
                         );
                     }
                     if pass_results.len() == 3 {
@@ -680,12 +681,13 @@ fn encode_planes_internal(
                                 ac_bias: config.ac_bias,
                                 tune: config.tune,
                             };
-                            if let Some(c_dcts) = pass_results[comp].dcts.as_deref() {
+                            let pr_c = &mut pass_results[comp];
+                            if let Some(c_dcts) = pr_c.dcts.as_deref() {
                                 requantize_ac_with_empirical_rates(
                                     c_dcts,
-                                    &pass_results[comp].analyses,
+                                    &pr_c.analyses,
                                     &c_cfg,
-                                    &mut pass_results[comp].blocks,
+                                    &mut pr_c.blocks,
                                 );
                             }
                         }
