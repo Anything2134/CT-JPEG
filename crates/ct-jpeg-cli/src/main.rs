@@ -271,10 +271,7 @@ fn main() -> ExitCode {
     let dyn_img = match image::DynamicImage::from_decoder(decoder) {
         Ok(i) => i,
         Err(err) => {
-            eprintln!(
-                "error: failed to decode `{}`: {err}",
-                cli.input.display()
-            );
+            eprintln!("error: failed to decode `{}`: {err}", cli.input.display());
             return ExitCode::FAILURE;
         }
     };

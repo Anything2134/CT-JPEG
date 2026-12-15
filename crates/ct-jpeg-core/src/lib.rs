@@ -420,8 +420,14 @@ pub fn encode_rgb8_with_options(
     let mut profiler = Profiler::new(config.profile);
     let (r, g, b) = profiler.measure(Stage::Color, || unpack_rgb8_to_planar(rgb8));
     let sub = resolve_subsampling(config.subsampling);
-    let planes =
-        planar_srgb_to_ycbcr_planes(width, height, (&r, &g, &b), sub, config.sharp_yuv, &mut profiler);
+    let planes = planar_srgb_to_ycbcr_planes(
+        width,
+        height,
+        (&r, &g, &b),
+        sub,
+        config.sharp_yuv,
+        &mut profiler,
+    );
     encode_planes_internal(planes, plan.effective_distance, config, meta, profiler)
 }
 
@@ -443,8 +449,14 @@ pub fn encode_rgb16_with_options(
     let mut profiler = Profiler::new(config.profile);
     let (r, g, b) = profiler.measure(Stage::Color, || unpack_rgb16_to_planar(rgb16));
     let sub = resolve_subsampling(config.subsampling);
-    let planes =
-        planar_srgb_to_ycbcr_planes(width, height, (&r, &g, &b), sub, config.sharp_yuv, &mut profiler);
+    let planes = planar_srgb_to_ycbcr_planes(
+        width,
+        height,
+        (&r, &g, &b),
+        sub,
+        config.sharp_yuv,
+        &mut profiler,
+    );
     encode_planes_internal(planes, plan.effective_distance, config, meta, profiler)
 }
 
@@ -466,8 +478,14 @@ pub fn encode_rgb_f32_with_options(
     let mut profiler = Profiler::new(config.profile);
     let (r, g, b) = profiler.measure(Stage::Color, || unpack_rgb_f32_to_planar(rgb_f32));
     let sub = resolve_subsampling(config.subsampling);
-    let planes =
-        planar_srgb_to_ycbcr_planes(width, height, (&r, &g, &b), sub, config.sharp_yuv, &mut profiler);
+    let planes = planar_srgb_to_ycbcr_planes(
+        width,
+        height,
+        (&r, &g, &b),
+        sub,
+        config.sharp_yuv,
+        &mut profiler,
+    );
     encode_planes_internal(planes, plan.effective_distance, config, meta, profiler)
 }
 

@@ -40,13 +40,7 @@ pub fn rgb_to_ycbcr_scalar(r: &[f32], g: &[f32], b: &[f32], out: [&mut [f32]; 3]
 }
 
 #[attune(_*_t, define(f32x8))]
-fn rgb_to_ycbcr_simd_impl(
-    token: Token,
-    r: &[f32],
-    g: &[f32],
-    b: &[f32],
-    out: [&mut [f32]; 3],
-) {
+fn rgb_to_ycbcr_simd_impl(token: Token, r: &[f32], g: &[f32], b: &[f32], out: [&mut [f32]; 3]) {
     let [y_out, cb_out, cr_out] = out;
     let (rc, rt) = r.as_chunks::<8>();
     let (gc, gt) = g.as_chunks::<8>();
@@ -83,13 +77,7 @@ pub fn rgb_to_ycbcr_planes(r: &[f32], g: &[f32], b: &[f32], out: [&mut [f32]; 3]
 }
 
 #[attune(_*_t, define(f32x8))]
-fn ycbcr_to_rgb_simd_impl(
-    token: Token,
-    y: &[f32],
-    cb: &[f32],
-    cr: &[f32],
-    out: [&mut [f32]; 3],
-) {
+fn ycbcr_to_rgb_simd_impl(token: Token, y: &[f32], cb: &[f32], cr: &[f32], out: [&mut [f32]; 3]) {
     let [r_out, g_out, b_out] = out;
     let (yc, yt) = y.as_chunks::<8>();
     let (cbc, cbt) = cb.as_chunks::<8>();
@@ -197,8 +185,7 @@ pub fn downsample_box_h2v2(src: &[f32], w: usize, h: usize) -> Vec<f32> {
         for cx in 0..cw {
             let x0 = cx * 2;
             let x1 = (x0 + 1).min(w - 1);
-            out[out_row + cx] =
-                0.25 * (src[r0 + x0] + src[r0 + x1] + src[r1 + x0] + src[r1 + x1]);
+            out[out_row + cx] = 0.25 * (src[r0 + x0] + src[r0 + x1] + src[r1 + x0] + src[r1 + x1]);
         }
     }
     out
@@ -323,14 +310,24 @@ mod tests {
         let (mut y_ref, mut cb_ref, mut cr_ref) = (vec![0.0; len], vec![0.0; len], vec![0.0; len]);
         rgb_to_ycbcr_scalar(&r, &g, &b, [&mut y_ref, &mut cb_ref, &mut cr_ref]);
 
-        for_each_token_permutation(CompileTimePolicy::Warn, |perm| {
+        let report = for_each_token_permutation(CompileTimePolicy::Warn, |perm| {
             let (mut y_s, mut cb_s, mut cr_s) = (vec![0.0; len], vec![0.0; len], vec![0.0; len]);
             rgb_to_ycbcr_planes(&r, &g, &b, [&mut y_s, &mut cb_s, &mut cr_s]);
             for i in 0..len {
-                assert!((y_ref[i] - y_s[i]).abs() < 1e-3, "Y mismatch at {i} ({perm})");
-                assert!((cb_ref[i] - cb_s[i]).abs() < 1e-3, "Cb mismatch at {i} ({perm})");
-                assert!((cr_ref[i] - cr_s[i]).abs() < 1e-3, "Cr mismatch at {i} ({perm})");
+                assert!(
+                    (y_ref[i] - y_s[i]).abs() < 1e-3,
+                    "Y mismatch at {i} ({perm})"
+                );
+                assert!(
+                    (cb_ref[i] - cb_s[i]).abs() < 1e-3,
+                    "Cb mismatch at {i} ({perm})"
+                );
+                assert!(
+                    (cr_ref[i] - cr_s[i]).abs() < 1e-3,
+                    "Cr mismatch at {i} ({perm})"
+                );
             }
         });
+        eprintln!("YCbCr SIMD permutation report: {report}");
     }
 }

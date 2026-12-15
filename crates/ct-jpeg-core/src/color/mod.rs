@@ -4,9 +4,7 @@ pub mod sharpyuv;
 
 use crate::SubsamplingMode;
 use crate::prof::{Profiler, Stage};
-use sharpyuv::{
-    downsample_box_h2, downsample_box_h2v2, rgb_to_ycbcr_planes, sharp_yuv_subsampled,
-};
+use sharpyuv::{downsample_box_h2, downsample_box_h2v2, rgb_to_ycbcr_planes, sharp_yuv_subsampled};
 
 /// Effective subsampling geometry after resolving `SubsamplingMode::Auto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

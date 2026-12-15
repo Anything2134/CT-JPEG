@@ -416,8 +416,7 @@ mod tests {
         };
 
         let jpg_box = ct_jpeg_core::encode_rgb8(w, h, &rgb, &cfg_box).expect("box encode");
-        let jpg_sharp =
-            ct_jpeg_core::encode_rgb8(w, h, &rgb, &cfg_sharp).expect("sharp encode");
+        let jpg_sharp = ct_jpeg_core::encode_rgb8(w, h, &rgb, &cfg_sharp).expect("sharp encode");
 
         let mut d_box = zune_jpeg::JpegDecoder::new(Cursor::new(&jpg_box));
         let mut d_sharp = zune_jpeg::JpegDecoder::new(Cursor::new(&jpg_sharp));
@@ -428,7 +427,8 @@ mod tests {
         let s_sharp = metrics::evaluate_rgb8(&rgb, &px_sharp, w, h).expect("sharp metrics");
 
         assert!(
-            s_sharp.butteraugli < s_box.butteraugli && s_sharp.mean_ciede2000 < s_box.mean_ciede2000,
+            s_sharp.butteraugli < s_box.butteraugli
+                && s_sharp.mean_ciede2000 < s_box.mean_ciede2000,
             "Sharp YUV expected lower Butteraugli/CIEDE2000: sharp=({:.3}, {:.3}) vs box=({:.3}, {:.3})",
             s_sharp.butteraugli,
             s_sharp.mean_ciede2000,
