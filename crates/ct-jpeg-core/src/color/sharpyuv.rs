@@ -147,7 +147,7 @@ fn ycbcr_to_rgb_simd_impl(token: Token, y: &[f32], cb: &[f32], cr: &[f32], out: 
     }
 }
 
-fn upsample_h2(src: &[f32], cw: usize, w: usize, h: usize, dst: &mut [f32]) {
+fn upsample_h2(src: &[f32], cw: usize, w: usize, _h: usize, dst: &mut [f32]) {
     dst.par_chunks_mut(w).enumerate().for_each(|(y, drow)| {
         let srow = &src[y * cw..(y + 1) * cw];
         for (x, slot) in drow.iter_mut().enumerate() {
