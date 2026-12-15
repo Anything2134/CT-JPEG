@@ -37,7 +37,11 @@ pub fn compute_deadzone_bias(
             // Preserve smooth tonal slopes to suppress CAMBI banding
             (0.45 + 0.03 * band_scale).clamp(0.42, 0.48)
         } else if analysis.is_edge_protected || m < 1.0 {
-            let edge_floor = if analysis.is_edge_protected { 0.25 } else { 0.0 };
+            let edge_floor = if analysis.is_edge_protected {
+                0.25
+            } else {
+                0.0
+            };
             let protect = (1.0 - m.min(1.0)).max(edge_floor);
             let gain = if matches!(tune, TuneProfile::Text) {
                 0.18

@@ -112,6 +112,9 @@ mod tests {
 
         apply_overshoot_deringing(&mut block, &qt, 1.0);
         let after = clamped_visible_sse(&orig, &block, &qt).expect("after sse");
-        assert!(after <= before, "deringing worsened sse: {after} > {before}");
+        assert!(
+            after <= before,
+            "deringing worsened sse: {after} > {before}"
+        );
     }
 }

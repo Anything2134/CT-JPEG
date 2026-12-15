@@ -130,10 +130,10 @@ pub fn analyze_block(
             let p12 = sample_clamped(y_plane, px, py + 1);
             let p22 = sample_clamped(y_plane, px + 1, py + 1);
 
-            let gx = (-3.0 * p00 + 3.0 * p20 - 10.0 * p01 + 10.0 * p21 - 3.0 * p02 + 3.0 * p22)
-                * inv16;
-            let gy = (-3.0 * p00 - 10.0 * p10 - 3.0 * p20 + 3.0 * p02 + 10.0 * p12 + 3.0 * p22)
-                * inv16;
+            let gx =
+                (-3.0 * p00 + 3.0 * p20 - 10.0 * p01 + 10.0 * p21 - 3.0 * p02 + 3.0 * p22) * inv16;
+            let gy =
+                (-3.0 * p00 - 10.0 * p10 - 3.0 * p20 + 3.0 * p02 + 10.0 * p12 + 3.0 * p22) * inv16;
 
             j_xx += gx * gx;
             j_yy += gy * gy;

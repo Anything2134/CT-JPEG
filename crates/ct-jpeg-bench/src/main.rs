@@ -459,7 +459,7 @@ mod tests {
         let mut ui_rgb = Vec::with_capacity((w * h * 3) as usize);
         for y in 0..h {
             for x in 0..w {
-                if ((x / 8) + (y / 8)).is_multiple_of(2) && (x % 8) >= 2 && (x % 8) <= 5 {
+                if ((x / 8) + (y / 8)).is_multiple_of(2) && (2..=5).contains(&(x % 8)) {
                     ui_rgb.extend_from_slice(&[255, 255, 255]);
                 } else {
                     ui_rgb.extend_from_slice(&[0, 0, 0]);
