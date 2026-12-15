@@ -25,7 +25,7 @@ pub fn compute_deadzone_bias(
             dz[nat_idx] = 0.5;
             continue;
         }
-        let band_scale = if k <= 9 {
+        let band_scale: f32 = if k <= 9 {
             0.45
         } else if k <= 27 {
             0.85
