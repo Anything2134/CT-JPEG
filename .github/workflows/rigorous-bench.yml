@@ -51,13 +51,14 @@ jobs:
       - name: Add reference tools to PATH
         run: echo "$HOME/.local/ct-jpeg-tools/bin" >> "$GITHUB_PATH"
 
-      - name: Setup isolated Python venv for CVVDP (CPU-only PyTorch)
+      - name: Setup isolated Python venv for CVVDP (CPU-only PyTorch + TorchVision)
         if: inputs.enable_cvvdp
         run: |
           python3 -m venv ~/.local/cvvdp-venv
           ~/.local/cvvdp-venv/bin/pip install --upgrade pip
-          ~/.local/cvvdp-venv/bin/pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          ~/.local/cvvdp-venv/bin/pip install --no-cache-dir             --index-url https://download.pytorch.org/whl/cpu             torch torchvision
           ~/.local/cvvdp-venv/bin/pip install --no-cache-dir pillow cvvdp
+          ~/.local/cvvdp-venv/bin/python -c "import pycvvdp; pycvvdp.cvvdp(display_name='standard_4k'); print('CVVDP ready')" 
 
       - name: Build CT-JPEG workspace in release mode
         run: cargo build --release --workspace

@@ -8,14 +8,14 @@ use crate::analyze::BlockAnalysis;
 /// Anchored to 1.0 at low-frequency luma transitions and tapering at high spatial frequencies.
 #[rustfmt::skip]
 pub const W_CSF_LUMA: [f32; 64] = [
-    1.00, 1.04, 1.00, 0.90, 0.78, 0.65, 0.54, 0.45,
-    1.04, 1.02, 0.96, 0.86, 0.74, 0.62, 0.52, 0.43,
-    1.00, 0.96, 0.88, 0.78, 0.66, 0.56, 0.46, 0.39,
-    0.90, 0.86, 0.78, 0.68, 0.58, 0.48, 0.40, 0.35,
-    0.78, 0.74, 0.66, 0.58, 0.50, 0.42, 0.36, 0.31,
-    0.65, 0.62, 0.56, 0.48, 0.42, 0.36, 0.31, 0.27,
-    0.54, 0.52, 0.46, 0.40, 0.36, 0.31, 0.27, 0.24,
-    0.45, 0.43, 0.39, 0.35, 0.31, 0.27, 0.24, 0.22,
+    1.00, 1.04, 1.00, 0.94, 0.86, 0.78, 0.70, 0.64,
+    1.04, 1.02, 0.98, 0.90, 0.82, 0.74, 0.68, 0.62,
+    1.00, 0.98, 0.92, 0.84, 0.76, 0.70, 0.64, 0.58,
+    0.94, 0.90, 0.84, 0.78, 0.70, 0.64, 0.58, 0.54,
+    0.86, 0.82, 0.76, 0.70, 0.64, 0.58, 0.54, 0.50,
+    0.78, 0.74, 0.70, 0.64, 0.58, 0.54, 0.50, 0.48,
+    0.70, 0.68, 0.64, 0.58, 0.54, 0.50, 0.48, 0.46,
+    0.64, 0.62, 0.58, 0.54, 0.50, 0.48, 0.46, 0.45,
 ];
 
 /// Chroma CSF weighting matrix (`Cb`/`Cr`), attenuated more steeply at high frequencies.
@@ -41,7 +41,7 @@ pub fn compute_hvs_masking(
     is_chroma: bool,
 ) -> [f32; 64] {
     let mut delta = [0.0f32; 64];
-    if analysis.is_edge_protected || analysis.is_gradient || analysis.var_min_4x4 < 4.0 {
+    if analysis.is_edge_protected || analysis.is_gradient || analysis.var_min_4x4 < 6.0 {
         return delta;
     }
 
@@ -57,8 +57,8 @@ pub fn compute_hvs_masking(
         let weighted = dct_natural[i] * w_csf[i];
         ac_energy += weighted * weighted;
     }
-    let block_mask_base = (ac_energy * (1.0 / 63.0)).sqrt() * 0.28;
-    let activity_scale = ((analysis.activity_mult - 0.85).max(0.0) * 0.65).min(1.0);
+    let block_mask_base = (ac_energy * (1.0 / 63.0)).sqrt() * 0.14;
+    let activity_scale = ((analysis.activity_mult - 0.95).max(0.0) * 0.55).min(1.0);
 
     for i in 1..64 {
         let v = i / 8;
@@ -78,13 +78,12 @@ pub fn compute_hvs_masking(
             }
         }
         let local_rms = if cnt > 0.0 {
-            (local_e / cnt).sqrt() * 0.22
+            (local_e / cnt).sqrt() * 0.11
         } else {
             0.0
         };
         let raw_mask = (0.5 * block_mask_base + 0.5 * local_rms) * activity_scale;
-        // Never allow masking threshold to exceed 32% of the coefficient magnitude
-        delta[i] = raw_mask.min(dct_natural[i].abs() * 0.32);
+        delta[i] = raw_mask.min(dct_natural[i].abs() * 0.20);
     }
     delta
 }

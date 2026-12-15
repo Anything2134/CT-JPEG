@@ -36,16 +36,15 @@ impl TrellisRateModel {
         };
 
         let mut ac_symbol_bits = [14.0f32; 256];
-        ac_symbol_bits[0x00] = if is_chroma { 2.0 } else { 4.0 }; // EOB
-        ac_symbol_bits[0xF0] = if is_chroma { 10.0 } else { 11.0 }; // ZRL
+        ac_symbol_bits[0x00] = if is_chroma { 1.8 } else { 2.8 }; // EOB
+        ac_symbol_bits[0xF0] = if is_chroma { 9.0 } else { 9.5 }; // ZRL
         for run in 0..16usize {
             for size in 1..=10usize {
                 let sym = (run << 4) | size;
-                // Empirical smooth code length prior for natural images
                 let est = if is_chroma {
-                    2.5 + (run as f32) * 0.85 + (size as f32) * 1.45
+                    2.0 + (run as f32) * 0.65 + (size as f32) * 1.25
                 } else {
-                    2.2 + (run as f32) * 0.72 + (size as f32) * 1.35
+                    1.9 + (run as f32) * 0.58 + (size as f32) * 1.15
                 };
                 ac_symbol_bits[sym] = est.clamp(2.0, 16.0);
             }
@@ -92,16 +91,16 @@ pub struct TrellisPlaneConfig<'a> {
 /// Computes unified Parseval-calibrated base Lagrangian `lambda_base` for a plane.
 #[must_use]
 pub fn compute_lambda_base(qtable_natural: &[u16; 64], is_chroma: bool, tune: TuneProfile) -> f32 {
-    // Low/mid-frequency RMS step anchors lambda cleanly across Q20..Q98 (Invariant II)
+    // Anchor lambda to low-frequency step variance matching ~0.50 Q break-even in HVS-M SSE
     let mut sum_q2 = 0.0f32;
     let mut cnt = 0.0f32;
-    for &nat_idx in ZIGZAG_TO_NATURAL.iter().take(28).skip(1) {
+    for &nat_idx in ZIGZAG_TO_NATURAL.iter().take(12).skip(1) {
         let q = f32::from(qtable_natural[nat_idx].max(1));
         sum_q2 += q * q;
         cnt += 1.0;
     }
     let mean_q2 = sum_q2 / cnt.max(1.0);
-    let base_gain = if is_chroma { 0.055 } else { 0.082 };
+    let base_gain = if is_chroma { 0.020 } else { 0.028 };
     let tune_gain = match tune {
         TuneProfile::Text => 0.65,
         TuneProfile::Art => 0.80,
@@ -308,6 +307,7 @@ pub fn trellis_quantize_ac_block(
 /// in exact scan order (`[-1024, 1023]` and `|delta_dc| <= 2047` strictly enforced).
 pub fn trellis_optimize_dc_sequence(
     raw_dcs: &[f32],
+    protect_dc: &[bool],
     q_dc: u16,
     lambda_dc: f32,
     rate_model: &TrellisRateModel,
@@ -318,13 +318,17 @@ pub fn trellis_optimize_dc_sequence(
     }
     let q = f32::from(q_dc.max(1));
     let mut cands = Vec::with_capacity(n);
-    for &raw in raw_dcs {
+    for (idx, &raw) in raw_dcs.iter().enumerate() {
         let base = (raw / q).round().clamp(-1024.0, 1023.0) as i16;
-        cands.push([
-            (base - 1).clamp(-1024, 1023),
-            base,
-            (base + 1).clamp(-1024, 1023),
-        ]);
+        if protect_dc.get(idx).copied().unwrap_or(false) {
+            cands.push([base, base, base]);
+        } else {
+            cands.push([
+                (base - 1).clamp(-1024, 1023),
+                base,
+                (base + 1).clamp(-1024, 1023),
+            ]);
+        }
     }
 
     let mut dp_cost = vec![[f32::INFINITY; 3]; n];
@@ -418,8 +422,9 @@ mod tests {
     #[test]
     fn dc_trellis_respects_t81_differential_bounds() {
         let dcs = [-1020.0f32, 1020.0, -1010.0, 1010.0];
+        let prot = [false; 4];
         let rm = TrellisRateModel::standard_annex_k(false);
-        let out = trellis_optimize_dc_sequence(&dcs, 1, 2.0, &rm);
+        let out = trellis_optimize_dc_sequence(&dcs, &prot, 1, 0.25, &rm);
         assert_eq!(out.len(), 4);
         assert!(out.iter().all(|&v| (-1024..=1023).contains(&v)));
         for w in out.windows(2) {

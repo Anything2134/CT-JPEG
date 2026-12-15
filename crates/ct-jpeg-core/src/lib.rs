@@ -509,11 +509,10 @@ fn optimize_dc_for_component(
     q_dc: u16,
     lambda_dc: f32,
     rate_model: &TrellisRateModel,
-    dcts: Option<&[[f32; 64]]>,
-    blocks: &mut [[i16; 64]],
+    pass_res: &mut PlanePassResult,
     scan_order_indices: &[usize],
 ) {
-    let raw_dcs: Vec<f32> = if let Some(dct_slice) = dcts {
+    let raw_dcs: Vec<f32> = if let Some(dct_slice) = pass_res.dcts.as_deref() {
         scan_order_indices
             .iter()
             .map(|&idx| dct_slice[idx][0])
@@ -526,15 +525,22 @@ fn optimize_dc_for_component(
                 let bx = idx % bx_count;
                 let by = idx / bx_count;
                 let spatial = plane.extract_block_shifted(bx, by);
-                // Orthonormal DC = sum(spatial) / 8.0 (avoids full 2D FDCT just for DC)
                 spatial.iter().sum::<f32>() * 0.125
             })
             .collect()
     };
+    let protect_dc: Vec<bool> = scan_order_indices
+        .iter()
+        .map(|&idx| {
+            let a = &pass_res.analyses[idx];
+            a.is_gradient || a.is_edge_protected
+        })
+        .collect();
 
-    let opt_dcs = trellis_optimize_dc_sequence(&raw_dcs, q_dc, lambda_dc, rate_model);
+    let opt_dcs =
+        trellis_optimize_dc_sequence(&raw_dcs, &protect_dc, q_dc, lambda_dc, rate_model);
     for (&idx, &new_dc) in scan_order_indices.iter().zip(opt_dcs.iter()) {
-        blocks[idx][0] = new_dc;
+        pass_res.blocks[idx][0] = new_dc;
     }
 }
 
@@ -704,10 +710,9 @@ fn encode_planes_internal(
             optimize_dc_for_component(
                 &planes.planes[0],
                 qtables.y[0],
-                y_lambda * 0.65,
+                y_lambda * 0.12,
                 &y_rate_final,
-                y_res[0].dcts.as_deref(),
-                &mut y_res[0].blocks,
+                &mut y_res[0],
                 &y_order,
             );
             if rest.len() == 2 {
@@ -715,20 +720,18 @@ fn encode_planes_internal(
                 optimize_dc_for_component(
                     &planes.planes[1],
                     qtables.cb[0],
-                    c_lambda * 0.65,
+                    c_lambda * 0.12,
                     &c_rate_final,
-                    rest[0].dcts.as_deref(),
-                    &mut rest[0].blocks,
+                    &mut rest[0],
                     &c_order,
                 );
                 let c2_order: Vec<usize> = (0..rest[1].blocks.len()).collect();
                 optimize_dc_for_component(
                     &planes.planes[2],
                     qtables.cr[0],
-                    c_lambda * 0.65,
+                    c_lambda * 0.12,
                     &c_rate_final,
-                    rest[1].dcts.as_deref(),
-                    &mut rest[1].blocks,
+                    &mut rest[1],
                     &c2_order,
                 );
             }
