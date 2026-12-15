@@ -537,8 +537,7 @@ fn optimize_dc_for_component(
         })
         .collect();
 
-    let opt_dcs =
-        trellis_optimize_dc_sequence(&raw_dcs, &protect_dc, q_dc, lambda_dc, rate_model);
+    let opt_dcs = trellis_optimize_dc_sequence(&raw_dcs, &protect_dc, q_dc, lambda_dc, rate_model);
     for (&idx, &new_dc) in scan_order_indices.iter().zip(opt_dcs.iter()) {
         pass_res.blocks[idx][0] = new_dc;
     }

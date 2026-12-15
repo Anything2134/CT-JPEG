@@ -206,17 +206,19 @@ pub fn downsample_box_h2v2(src: &[f32], w: usize, h: usize) -> Vec<f32> {
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
     let mut out = vec![0.0f32; cw * ch];
-    out.par_chunks_mut(cw).enumerate().for_each(|(cy, out_row)| {
-        let y0 = cy * 2;
-        let y1 = (y0 + 1).min(h - 1);
-        let r0 = &src[y0 * w..(y0 + 1) * w];
-        let r1 = &src[y1 * w..(y1 + 1) * w];
-        for (cx, slot) in out_row.iter_mut().enumerate() {
-            let x0 = cx * 2;
-            let x1 = (x0 + 1).min(w - 1);
-            *slot = 0.25 * (r0[x0] + r0[x1] + r1[x0] + r1[x1]);
-        }
-    });
+    out.par_chunks_mut(cw)
+        .enumerate()
+        .for_each(|(cy, out_row)| {
+            let y0 = cy * 2;
+            let y1 = (y0 + 1).min(h - 1);
+            let r0 = &src[y0 * w..(y0 + 1) * w];
+            let r1 = &src[y1 * w..(y1 + 1) * w];
+            for (cx, slot) in out_row.iter_mut().enumerate() {
+                let x0 = cx * 2;
+                let x1 = (x0 + 1).min(w - 1);
+                *slot = 0.25 * (r0[x0] + r0[x1] + r1[x0] + r1[x1]);
+            }
+        });
     out
 }
 
@@ -238,8 +240,8 @@ pub fn sharp_yuv_subsampled(
     let n = w * h;
 
     // Warm LazyLock tables once before parallel dispatch
-    let _ = *SRGB_TO_LIN_LUT;
-    let _ = *LIN_TO_SRGB_LUT;
+    let _ = LazyLock::force(&SRGB_TO_LIN_LUT);
+    let _ = LazyLock::force(&LIN_TO_SRGB_LUT);
 
     let inv_255 = 1.0 / 255.0;
     let mut target_lin_y = vec![0.0f32; n];
