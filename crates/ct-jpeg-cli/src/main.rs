@@ -246,21 +246,61 @@ fn main() -> ExitCode {
         );
     }
 
-    let img = match image::open(&cli.input) {
-        Ok(i) => i.to_rgb8(),
+    let mut decoder = match image::ImageReader::open(&cli.input)
+        .map_err(image::ImageError::IoError)
+        .and_then(|r| r.with_guessed_format().map_err(image::ImageError::IoError))
+        .and_then(|r| r.into_decoder())
+    {
+        Ok(dec) => dec,
         Err(err) => {
             eprintln!(
-                "error: failed to read input `{}`: {err}",
+                "error: failed to open input `{}`: {err}",
                 cli.input.display()
             );
             return ExitCode::FAILURE;
         }
     };
-    let (w, h) = img.dimensions();
-    let raw = img.into_raw();
+
+    use image::ImageDecoder as _;
+    let meta = ct_jpeg_core::MetadataPayload {
+        icc_profile: decoder.icc_profile().ok().flatten(),
+        exif: decoder.exif_metadata().ok().flatten(),
+        xmp: None,
+    };
+
+    let dyn_img = match image::DynamicImage::from_decoder(decoder) {
+        Ok(i) => i,
+        Err(err) => {
+            eprintln!(
+                "error: failed to decode `{}`: {err}",
+                cli.input.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let w = dyn_img.width();
+    let h = dyn_img.height();
 
     if cli.plan {
-        match plan_pipeline(w, h, PixelFormat::Rgb8, raw.len(), &cfg) {
+        let fmt = match &dyn_img {
+            image::DynamicImage::ImageLuma8(_) => PixelFormat::Gray8,
+            image::DynamicImage::ImageRgb16(_)
+            | image::DynamicImage::ImageRgba16(_)
+            | image::DynamicImage::ImageLuma16(_) => PixelFormat::Rgb16,
+            image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_) => {
+                PixelFormat::RgbF32
+            }
+            _ => PixelFormat::Rgb8,
+        };
+        let byte_len = (w as usize)
+            * (h as usize)
+            * match fmt {
+                PixelFormat::Gray8 => 1,
+                PixelFormat::Rgb16 => 6,
+                PixelFormat::RgbF32 => 12,
+                _ => 3,
+            };
+        match plan_pipeline(w, h, fmt, byte_len, &cfg) {
             Ok(plan) => {
                 println!(
                     "CT-JPEG Plan: {}x{} ({}x{} MCUs), distance={:.3}, threads={}, trellis={}, dqt_opt={}",
@@ -285,10 +325,40 @@ fn main() -> ExitCode {
         }
     }
 
-    match (
-        ct_jpeg_core::encode_rgb8_with_report(w, h, &raw, &cfg),
-        &cli.output,
-    ) {
+    let encode_res = match dyn_img {
+        image::DynamicImage::ImageLuma8(gray) => {
+            ct_jpeg_core::encode_gray8_with_options(w, h, &gray.into_raw(), &cfg, &meta)
+        }
+        image::DynamicImage::ImageRgb16(rgb16) => {
+            ct_jpeg_core::encode_rgb16_with_options(w, h, &rgb16.into_raw(), &cfg, &meta)
+        }
+        image::DynamicImage::ImageRgba16(rgba16) => {
+            let raw = rgba16.into_raw();
+            let (px, _) = raw.as_chunks::<4>();
+            let mut rgb16 = Vec::with_capacity(px.len() * 3);
+            for &[r, g, b, _] in px {
+                rgb16.extend_from_slice(&[r, g, b]);
+            }
+            ct_jpeg_core::encode_rgb16_with_options(w, h, &rgb16, &cfg, &meta)
+        }
+        image::DynamicImage::ImageLuma16(luma16) => {
+            let raw = luma16.into_raw();
+            let mut rgb16 = Vec::with_capacity(raw.len() * 3);
+            for &y in &raw {
+                rgb16.extend_from_slice(&[y, y, y]);
+            }
+            ct_jpeg_core::encode_rgb16_with_options(w, h, &rgb16, &cfg, &meta)
+        }
+        image::DynamicImage::ImageRgb32F(rgbf) => {
+            ct_jpeg_core::encode_rgb_f32_with_options(w, h, &rgbf.into_raw(), &cfg, &meta)
+        }
+        other => {
+            let rgb8 = other.to_rgb8().into_raw();
+            ct_jpeg_core::encode_rgb8_with_options(w, h, &rgb8, &cfg, &meta)
+        }
+    };
+
+    match (encode_res, &cli.output) {
         (Ok(out), Some(out_path)) => {
             if let Err(err) = std::fs::write(out_path, &out.jpeg) {
                 eprintln!("error: failed to write `{}`: {err}", out_path.display());

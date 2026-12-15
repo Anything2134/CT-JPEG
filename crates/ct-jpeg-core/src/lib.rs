@@ -2,9 +2,10 @@
 
 //! CT-JPEG Core Encoder Library.
 //!
-//! Phase 1A delivers a deterministic, parallel, ITU-T T.81 compliant f32 JPEG encoder
-//! (Baseline SOF0 and Progressive SOF2) with Parseval-orthonormal FDCT, independent Y/Cb/Cr
-//! quantization matrices, and Package-Merge <=16-bit Huffman coding.
+//! Phase 1 delivers end-to-end native f32 precision ingestion (8/16/f32/Gray),
+//! linear-light Sharp YUV downsampling, archmage-accelerated AVX2/NEON FDCT & color
+//! kernels, independent Y/Cb/Cr DQTs, Package-Merge <=16b Huffman coding, metadata
+//! passthrough (EXIF/XMP/ICC), and strictly compliant Baseline SOF0 / Progressive SOF2 output.
 
 pub mod analyze;
 pub mod color;
@@ -15,8 +16,12 @@ pub mod psycho;
 pub mod quantize;
 pub mod transform;
 
-use color::{PlaneF32, ResolvedSubsampling, resolve_subsampling, rgb8_to_ycbcr_planes};
-use container::{write_dqt, write_eoi, write_sof, write_soi_and_jfif};
+use color::{
+    ImagePlanesF32, PlaneF32, ResolvedSubsampling, gray_f32_to_planes, planar_srgb_to_ycbcr_planes,
+    resolve_subsampling, unpack_rgb_f32_to_planar, unpack_rgb8_to_planar, unpack_rgb16_to_planar,
+};
+pub use container::MetadataPayload;
+use container::{write_dqt, write_eoi, write_metadata, write_sof, write_soi_and_jfif};
 use entropy::{encode_baseline_sof0, encode_progressive_sof2};
 use prof::{Profiler, Stage, StageReport};
 use quantize::{build_quant_tables, quantize_block_zigzag};
@@ -328,7 +333,6 @@ fn fdct_and_quantize_plane(plane: &PlaneF32, qtable: &[u16; 64]) -> Vec<[i16; 64
     let total_blocks = bx_count * by_count;
     let mut blocks = vec![[0i16; 64]; total_blocks];
 
-    // Deterministic row-major block processing via rayon
     blocks
         .par_chunks_mut(bx_count)
         .enumerate()
@@ -353,22 +357,14 @@ fn run_in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> Result<
     Ok(pool.install(f))
 }
 
-/// Encodes packed 8-bit sRGB pixels into a compliant JPEG bitstream and stage profile.
-pub fn encode_rgb8_with_report(
-    width: u32,
-    height: u32,
-    rgb8: &[u8],
+fn encode_planes_internal(
+    planes: ImagePlanesF32,
+    effective_distance: f32,
     config: &EncoderConfig,
+    meta: &MetadataPayload,
+    mut profiler: Profiler,
 ) -> Result<EncodeOutput, EncodeError> {
-    let plan = plan_pipeline(width, height, PixelFormat::Rgb8, rgb8.len(), config)?;
-    let mut profiler = Profiler::new(config.profile);
-
-    let subsampling = resolve_subsampling(config.subsampling);
-    let planes = profiler.measure(Stage::Color, || {
-        rgb8_to_ycbcr_planes(width, height, rgb8, subsampling)
-    });
-
-    let qtables = build_quant_tables(plan.effective_distance);
+    let qtables = build_quant_tables(effective_distance);
     let comp_blocks = profiler.measure(Stage::Fdct, || {
         run_in_pool(config.threads, || {
             let y_blocks = fdct_and_quantize_plane(&planes.planes[0], &qtables.y);
@@ -382,9 +378,10 @@ pub fn encode_rgb8_with_report(
         })
     })?;
 
-    let mut jpeg = Vec::with_capacity((width as usize * height as usize) / 4 + 1024);
+    let mut jpeg = Vec::with_capacity((planes.width as usize * planes.height as usize) / 4 + 1024);
     profiler.measure(Stage::Bitpack, || {
         write_soi_and_jfif(&mut jpeg);
+        write_metadata(&mut jpeg, config.metadata, meta);
         write_dqt(&mut jpeg, 0, &qtables.y);
         if !matches!(planes.subsampling, ResolvedSubsampling::Gray) {
             write_dqt(&mut jpeg, 1, &qtables.cb);
@@ -393,8 +390,8 @@ pub fn encode_rgb8_with_report(
         write_sof(
             &mut jpeg,
             config.progressive,
-            width as u16,
-            height as u16,
+            planes.width as u16,
+            planes.height as u16,
             planes.subsampling,
         );
         if config.progressive {
@@ -409,6 +406,96 @@ pub fn encode_rgb8_with_report(
         jpeg,
         profile_report: profiler.report(),
     })
+}
+
+/// Encodes packed 8-bit sRGB pixels with metadata passthrough and stage profile.
+pub fn encode_rgb8_with_options(
+    width: u32,
+    height: u32,
+    rgb8: &[u8],
+    config: &EncoderConfig,
+    meta: &MetadataPayload,
+) -> Result<EncodeOutput, EncodeError> {
+    let plan = plan_pipeline(width, height, PixelFormat::Rgb8, rgb8.len(), config)?;
+    let mut profiler = Profiler::new(config.profile);
+    let (r, g, b) = profiler.measure(Stage::Color, || unpack_rgb8_to_planar(rgb8));
+    let sub = resolve_subsampling(config.subsampling);
+    let planes =
+        planar_srgb_to_ycbcr_planes(width, height, (&r, &g, &b), sub, config.sharp_yuv, &mut profiler);
+    encode_planes_internal(planes, plan.effective_distance, config, meta, profiler)
+}
+
+/// Encodes packed 16-bit sRGB pixels natively in f32 without u8 truncation (Invariant I).
+pub fn encode_rgb16_with_options(
+    width: u32,
+    height: u32,
+    rgb16: &[u16],
+    config: &EncoderConfig,
+    meta: &MetadataPayload,
+) -> Result<EncodeOutput, EncodeError> {
+    let plan = plan_pipeline(
+        width,
+        height,
+        PixelFormat::Rgb16,
+        std::mem::size_of_val(rgb16),
+        config,
+    )?;
+    let mut profiler = Profiler::new(config.profile);
+    let (r, g, b) = profiler.measure(Stage::Color, || unpack_rgb16_to_planar(rgb16));
+    let sub = resolve_subsampling(config.subsampling);
+    let planes =
+        planar_srgb_to_ycbcr_planes(width, height, (&r, &g, &b), sub, config.sharp_yuv, &mut profiler);
+    encode_planes_internal(planes, plan.effective_distance, config, meta, profiler)
+}
+
+/// Encodes packed `[0.0, 1.0]` f32 RGB pixels natively in f32 without u8 truncation (Invariant I).
+pub fn encode_rgb_f32_with_options(
+    width: u32,
+    height: u32,
+    rgb_f32: &[f32],
+    config: &EncoderConfig,
+    meta: &MetadataPayload,
+) -> Result<EncodeOutput, EncodeError> {
+    let plan = plan_pipeline(
+        width,
+        height,
+        PixelFormat::RgbF32,
+        std::mem::size_of_val(rgb_f32),
+        config,
+    )?;
+    let mut profiler = Profiler::new(config.profile);
+    let (r, g, b) = profiler.measure(Stage::Color, || unpack_rgb_f32_to_planar(rgb_f32));
+    let sub = resolve_subsampling(config.subsampling);
+    let planes =
+        planar_srgb_to_ycbcr_planes(width, height, (&r, &g, &b), sub, config.sharp_yuv, &mut profiler);
+    encode_planes_internal(planes, plan.effective_distance, config, meta, profiler)
+}
+
+/// Encodes 8-bit grayscale pixels as a 1-component JPEG (`SOF0` / `SOF2`).
+pub fn encode_gray8_with_options(
+    width: u32,
+    height: u32,
+    gray8: &[u8],
+    config: &EncoderConfig,
+    meta: &MetadataPayload,
+) -> Result<EncodeOutput, EncodeError> {
+    let plan = plan_pipeline(width, height, PixelFormat::Gray8, gray8.len(), config)?;
+    let mut profiler = Profiler::new(config.profile);
+    let gray_f32: Vec<f32> = profiler.measure(Stage::Color, || {
+        gray8.iter().map(|&v| f32::from(v)).collect()
+    });
+    let planes = gray_f32_to_planes(width, height, &gray_f32);
+    encode_planes_internal(planes, plan.effective_distance, config, meta, profiler)
+}
+
+/// Encodes packed 8-bit sRGB pixels and returns bitstream + stage profile.
+pub fn encode_rgb8_with_report(
+    width: u32,
+    height: u32,
+    rgb8: &[u8],
+    config: &EncoderConfig,
+) -> Result<EncodeOutput, EncodeError> {
+    encode_rgb8_with_options(width, height, rgb8, config, &MetadataPayload::default())
 }
 
 /// Primary 8-bit RGB encoding entry point returning the JPEG bitstream.

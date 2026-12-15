@@ -1,17 +1,107 @@
-//! ITU-T T.81 JPEG marker formatting (SOI, APP0/JFIF, DQT, SOF0/SOF2, DHT, SOS, EOI).
+//! ITU-T T.81 JPEG marker formatting and EXIF/XMP/ICC metadata segment writers.
 
+use crate::MetadataMode;
 use crate::color::ResolvedSubsampling;
 use crate::entropy::HuffmanTable;
 use crate::quantize::ZIGZAG_TO_NATURAL;
 
+/// Optional metadata segments forwarded from source images.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetadataPayload {
+    pub icc_profile: Option<Vec<u8>>,
+    pub exif: Option<Vec<u8>>,
+    pub xmp: Option<Vec<u8>>,
+}
+
 /// Writes SOI (`0xFF 0xD8`) + standard JFIF 1.01 APP0 segment.
 pub fn write_soi_and_jfif(out: &mut Vec<u8>) {
     out.extend_from_slice(&[0xFF, 0xD8]);
-    // APP0 JFIF 1.01 (length 16)
     out.extend_from_slice(&[
         0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00,
         0x01, 0x00, 0x00,
     ]);
+}
+
+/// Writes APP1 EXIF segment (`Exif\0\0` + TIFF header) if within 16-bit marker length limits.
+pub fn write_app1_exif(out: &mut Vec<u8>, raw_exif: &[u8]) {
+    if raw_exif.is_empty() {
+        return;
+    }
+    let has_prefix = raw_exif.starts_with(b"Exif\0\0");
+    let payload_len = raw_exif.len() + if has_prefix { 0 } else { 6 };
+    if payload_len + 2 > usize::from(u16::MAX) {
+        return;
+    }
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&((payload_len + 2) as u16).to_be_bytes());
+    if !has_prefix {
+        out.extend_from_slice(b"Exif\0\0");
+    }
+    out.extend_from_slice(raw_exif);
+}
+
+/// Writes APP1 XMP segment (`http://ns.adobe.com/xap/1.0/\0` + UTF-8 packet).
+pub fn write_app1_xmp(out: &mut Vec<u8>, raw_xmp: &[u8]) {
+    const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    if raw_xmp.is_empty() {
+        return;
+    }
+    let has_ns = raw_xmp.starts_with(XMP_NS);
+    let payload_len = raw_xmp.len() + if has_ns { 0 } else { XMP_NS.len() };
+    if payload_len + 2 > usize::from(u16::MAX) {
+        return;
+    }
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&((payload_len + 2) as u16).to_be_bytes());
+    if !has_ns {
+        out.extend_from_slice(XMP_NS);
+    }
+    out.extend_from_slice(raw_xmp);
+}
+
+/// Writes ICC profile across one or more `APP2` chunks per ICC.1 (`ICC_PROFILE\0` + seq/total).
+pub fn write_app2_icc(out: &mut Vec<u8>, icc: &[u8]) {
+    const ICC_TAG: &[u8] = b"ICC_PROFILE\0";
+    const MAX_CHUNK: usize = 65_519; // 65535 - 2 (len) - 12 (tag) - 2 (seq/total)
+    if icc.is_empty() {
+        return;
+    }
+    let total = icc.len().div_ceil(MAX_CHUNK);
+    if total > 255 {
+        return;
+    }
+    for (idx, chunk) in icc.chunks(MAX_CHUNK).enumerate() {
+        let marker_len = (2 + ICC_TAG.len() + 2 + chunk.len()) as u16;
+        out.extend_from_slice(&[0xFF, 0xE2]);
+        out.extend_from_slice(&marker_len.to_be_bytes());
+        out.extend_from_slice(ICC_TAG);
+        out.push((idx + 1) as u8);
+        out.push(total as u8);
+        out.extend_from_slice(chunk);
+    }
+}
+
+/// Emits metadata markers according to the configured retention policy.
+pub fn write_metadata(out: &mut Vec<u8>, mode: MetadataMode, meta: &MetadataPayload) {
+    match mode {
+        MetadataMode::Strip => {}
+        MetadataMode::Minimal | MetadataMode::Icc => {
+            if let Some(icc) = &meta.icc_profile {
+                write_app2_icc(out, icc);
+            }
+        }
+        MetadataMode::All => {
+            if let Some(exif) = &meta.exif {
+                write_app1_exif(out, exif);
+            }
+            if let Some(xmp) = &meta.xmp {
+                write_app1_xmp(out, xmp);
+            }
+            if let Some(icc) = &meta.icc_profile {
+                write_app2_icc(out, icc);
+            }
+        }
+    }
 }
 
 /// Writes an 8-bit precision (`Pq = 0`) DQT segment in standard zigzag order.
@@ -39,16 +129,14 @@ pub fn write_sof(
     let len = 8u16 + 3 * u16::from(num_comp);
     out.extend_from_slice(&[0xFF, marker]);
     out.extend_from_slice(&len.to_be_bytes());
-    out.push(8); // 8-bit sample precision
+    out.push(8);
     out.extend_from_slice(&height.to_be_bytes());
     out.extend_from_slice(&width.to_be_bytes());
     out.push(num_comp);
 
     let (yh, yv) = subsampling.luma_factors();
-    // Component 1: Y -> DQT slot 0
     out.extend_from_slice(&[1, (yh << 4) | yv, 0]);
     if num_comp == 3 {
-        // Component 2: Cb -> DQT slot 1, Component 3: Cr -> DQT slot 2
         out.extend_from_slice(&[2, 0x11, 1]);
         out.extend_from_slice(&[3, 0x11, 2]);
     }
@@ -65,8 +153,6 @@ pub fn write_dht(out: &mut Vec<u8>, table_class: u8, table_id: u8, table: &Huffm
 }
 
 /// Writes a Scan Header (SOS `0xFF 0xDA`).
-///
-/// `components` holds `(component_id, dc_table_id, ac_table_id)`.
 pub fn write_sos(out: &mut Vec<u8>, components: &[(u8, u8, u8)], ss: u8, se: u8, ah: u8, al: u8) {
     let len = 6u16 + 2 * (components.len() as u16);
     out.extend_from_slice(&[0xFF, 0xDA]);

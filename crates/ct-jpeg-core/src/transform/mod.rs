@@ -1,10 +1,10 @@
 //! Parseval-orthonormal 8x8 f32 Type-II FDCT and IDCT (Invariant II).
 //!
-//! Basis norms satisfy sum_{x,y} |phi_{u,v}(x,y)|^2 = 1.0, which matches the
-//! ITU-T T.81 Section A.3.3 scaling directly (DC of constant 127 block = 1016.0).
+//! Includes safe token-gated AVX2/NEON SIMD dispatch (`archmage` + `magetypes`)
+//! continuously verified against the mandatory scalar reference oracle (`fdct_8x8_scalar`).
 
-// Orthonormal 1D DCT-II factors:
-// alpha(0) = 1 / sqrt(8), c_k = 0.5 * cos(k * pi / 16)
+use archmage::prelude::*;
+
 const C0: f32 = 0.353_553_38;
 const C1: f32 = 0.490_392_63;
 const C2: f32 = 0.461_939_75;
@@ -14,7 +14,6 @@ const C5: f32 = 0.277_785_12;
 const C6: f32 = 0.191_341_71;
 const C7: f32 = 0.097_545_16;
 
-/// 1D length-8 orthonormal DCT-II matrix `T[k][n]`.
 const DCT_MATRIX: [[f32; 8]; 8] = [
     [C0, C0, C0, C0, C0, C0, C0, C0],
     [C1, C3, C5, C7, -C7, -C5, -C3, -C1],
@@ -26,7 +25,6 @@ const DCT_MATRIX: [[f32; 8]; 8] = [
     [C7, -C5, C3, -C1, C1, -C3, C5, -C7],
 ];
 
-/// Computes 1D orthonormal DCT-II leveraging even/odd symmetry (16 muls).
 #[inline]
 fn fdct_1d(x: [f32; 8]) -> [f32; 8] {
     let e0 = x[0] + x[7];
@@ -56,11 +54,9 @@ fn fdct_1d(x: [f32; 8]) -> [f32; 8] {
     ]
 }
 
-/// Computes forward 2D 8x8 orthonormal Type-II DCT in row-major `(v, u)` layout.
-///
-/// Input `spatial` holds level-shifted samples (nominally `[-128.0, 127.0]`).
+/// Mandatory scalar reference oracle for forward 2D 8x8 orthonormal Type-II DCT.
 #[must_use]
-pub fn fdct_8x8(spatial: &[f32; 64]) -> [f32; 64] {
+pub fn fdct_8x8_scalar(spatial: &[f32; 64]) -> [f32; 64] {
     let mut tmp = [0.0f32; 64];
     for r in 0..8 {
         let base = r * 8;
@@ -96,7 +92,73 @@ pub fn fdct_8x8(spatial: &[f32; 64]) -> [f32; 64] {
     out
 }
 
-/// Computes inverse 2D 8x8 orthonormal Type-II DCT (exact transpose of `fdct_8x8`).
+#[inline]
+fn transpose_8x8_inplace(m: &mut [f32; 64]) {
+    for r in 0..8 {
+        for c in (r + 1)..8 {
+            m.swap(r * 8 + c, c * 8 + r);
+        }
+    }
+}
+
+#[attune(_*_t, define(f32x8))]
+fn fdct_cols_simd(token: Token, b: &mut [f32; 64]) {
+    let (rows, _) = b.as_chunks_mut::<8>();
+    let r0 = f32x8::load_t(token, &rows[0]);
+    let r1 = f32x8::load_t(token, &rows[1]);
+    let r2 = f32x8::load_t(token, &rows[2]);
+    let r3 = f32x8::load_t(token, &rows[3]);
+    let r4 = f32x8::load_t(token, &rows[4]);
+    let r5 = f32x8::load_t(token, &rows[5]);
+    let r6 = f32x8::load_t(token, &rows[6]);
+    let r7 = f32x8::load_t(token, &rows[7]);
+
+    let e0 = r0 + r7;
+    let e1 = r1 + r6;
+    let e2 = r2 + r5;
+    let e3 = r3 + r4;
+
+    let o0 = r0 - r7;
+    let o1 = r1 - r6;
+    let o2 = r2 - r5;
+    let o3 = r3 - r4;
+
+    let ee0 = e0 + e3;
+    let ee1 = e1 + e2;
+    let eo0 = e0 - e3;
+    let eo1 = e1 - e2;
+
+    let c0 = f32x8::splat_t(token, C0);
+    let c1 = f32x8::splat_t(token, C1);
+    let c2 = f32x8::splat_t(token, C2);
+    let c3 = f32x8::splat_t(token, C3);
+    let c4 = f32x8::splat_t(token, C4);
+    let c5 = f32x8::splat_t(token, C5);
+    let c6 = f32x8::splat_t(token, C6);
+    let c7 = f32x8::splat_t(token, C7);
+
+    (c0 * (ee0 + ee1)).store(&mut rows[0]);
+    (c1 * o0 + c3 * o1 + c5 * o2 + c7 * o3).store(&mut rows[1]);
+    (c2 * eo0 + c6 * eo1).store(&mut rows[2]);
+    (c3 * o0 - c7 * o1 - c1 * o2 - c5 * o3).store(&mut rows[3]);
+    (c4 * (ee0 - ee1)).store(&mut rows[4]);
+    (c5 * o0 - c1 * o1 + c7 * o2 + c3 * o3).store(&mut rows[5]);
+    (c6 * eo0 - c2 * eo1).store(&mut rows[6]);
+    (c7 * o0 - c5 * o1 + c3 * o2 - c1 * o3).store(&mut rows[7]);
+}
+
+/// Computes forward 2D 8x8 orthonormal Type-II DCT using AVX2/NEON SIMD with scalar fallback.
+#[must_use]
+pub fn fdct_8x8(spatial: &[f32; 64]) -> [f32; 64] {
+    let mut work = *spatial;
+    transpose_8x8_inplace(&mut work);
+    attuned!(fdct_cols_simd(&mut work));
+    transpose_8x8_inplace(&mut work);
+    attuned!(fdct_cols_simd(&mut work));
+    work
+}
+
+/// Computes inverse 2D 8x8 orthonormal Type-II DCT (exact transpose of `fdct_8x8_scalar`).
 #[must_use]
 pub fn idct_8x8(coeffs: &[f32; 64]) -> [f32; 64] {
     let mut tmp = [0.0f32; 64];
@@ -127,6 +189,7 @@ pub fn idct_8x8(coeffs: &[f32; 64]) -> [f32; 64] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archmage::testing::{CompileTimePolicy, for_each_token_permutation};
 
     #[test]
     fn orthonormal_basis_satisfies_parseval_and_roundtrip() {
@@ -157,12 +220,21 @@ mod tests {
     }
 
     #[test]
-    fn constant_127_block_matches_t81_dc_bound() {
-        let block = [127.0f32; 64];
-        let c = fdct_8x8(&block);
-        assert!((c[0] - 1016.0).abs() < 1e-3);
-        for &ac in &c[1..] {
-            assert!(ac.abs() < 1e-4);
+    fn check_simd_fdct_matches_scalar_oracle_across_all_tiers() {
+        let mut block = [0.0f32; 64];
+        for (i, slot) in block.iter_mut().enumerate() {
+            *slot = ((i * 29 + 11) % 256) as f32 - 128.0;
         }
+        let scalar_ref = fdct_8x8_scalar(&block);
+        let report = for_each_token_permutation(CompileTimePolicy::Warn, |perm| {
+            let simd_out = fdct_8x8(&block);
+            for (k, (&s, &v)) in scalar_ref.iter().zip(simd_out.iter()).enumerate() {
+                assert!(
+                    (s - v).abs() < 1e-3,
+                    "SIMD FDCT mismatch at k={k} ({perm}): scalar={s} simd={v}"
+                );
+            }
+        });
+        eprintln!("FDCT SIMD permutation report: {report}");
     }
 }

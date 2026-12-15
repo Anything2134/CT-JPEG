@@ -6,12 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Native f32 psychovisual JPEG encoder core (Phase 0 architecture & profiler)"
+description = "Native f32 psychovisual JPEG encoder core (Phase 1B Sharp YUV, SIMD, and T.81)"
 
 [features]
 default = []
 hw-cycles = []
 
 [dependencies]
+archmage = "0.9.33"
+magetypes = "0.9.33"
 rayon.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+archmage = { version = "0.9.33", features = ["testable_dispatch"] }

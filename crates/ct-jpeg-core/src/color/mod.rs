@@ -1,10 +1,12 @@
-//! Native f32 color conversion and edge-padded MCU plane preparation (Invariant I).
-//!
-//! Phase 1A establishes full-range BT.601 f32 YCbCr conversion with edge replication
-//! and 4:4:4 / 4:2:2 / 4:2:0 / 1-component Grayscale layout. Phase 1B upgrades chroma
-//! subsampling to linear-light Gauss-Newton Sharp YUV.
+//! Native f32 color ingestion (8/16/f32/Gray), YCbCr transform, and Sharp YUV (Invariant I & VI).
+
+pub mod sharpyuv;
 
 use crate::SubsamplingMode;
+use crate::prof::{Profiler, Stage};
+use sharpyuv::{
+    downsample_box_h2, downsample_box_h2v2, rgb_to_ycbcr_planes, sharp_yuv_subsampled,
+};
 
 /// Effective subsampling geometry after resolving `SubsamplingMode::Auto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +18,6 @@ pub enum ResolvedSubsampling {
 }
 
 impl ResolvedSubsampling {
-    /// Horizontal and vertical luma sampling factors `(h_samp, v_samp)`.
     #[must_use]
     pub const fn luma_factors(self) -> (u8, u8) {
         match self {
@@ -31,18 +32,13 @@ impl ResolvedSubsampling {
 #[derive(Debug, Clone)]
 pub struct PlaneF32 {
     pub data: Vec<f32>,
-    /// Actual unpadded component width in pixels.
     pub width: usize,
-    /// Actual unpadded component height in pixels.
     pub height: usize,
-    /// Width padded up to MCU multiple (`h_factor * 8` for Y, `8` for chroma).
     pub padded_width: usize,
-    /// Height padded up to MCU multiple (`v_factor * 8` for Y, `8` for chroma).
     pub padded_height: usize,
 }
 
 impl PlaneF32 {
-    /// Extracts a level-shifted (`-128.0`) 8x8 block at block coordinates `(bx, by)`.
     #[must_use]
     pub fn extract_block_shifted(&self, bx: usize, by: usize) -> [f32; 64] {
         let mut block = [0.0f32; 64];
@@ -58,13 +54,11 @@ impl PlaneF32 {
         block
     }
 
-    /// Number of 8x8 blocks horizontally for non-interleaved scans (`ceil(width / 8)`).
     #[must_use]
     pub const fn blocks_w(&self) -> usize {
         self.width.div_ceil(8)
     }
 
-    /// Number of 8x8 blocks vertically for non-interleaved scans (`ceil(height / 8)`).
     #[must_use]
     pub const fn blocks_h(&self) -> usize {
         self.height.div_ceil(8)
@@ -82,7 +76,7 @@ pub struct ImagePlanesF32 {
     pub planes: Vec<PlaneF32>,
 }
 
-/// Resolves `SubsamplingMode::Auto` in Phase 1A (`Yuv420` default; Phase 4 adds edge-density 444).
+/// Resolves `SubsamplingMode::Auto` in Phase 1 (`Yuv420` default; Phase 4 adds edge-density 444).
 #[must_use]
 pub const fn resolve_subsampling(mode: SubsamplingMode) -> ResolvedSubsampling {
     match mode {
@@ -119,14 +113,16 @@ fn pad_plane_replicate(
     }
 }
 
-/// Converts packed sRGB `u8` pixels directly into nominal `[0.0, 255.0]` f32 YCbCr planes.
-#[must_use]
-pub fn rgb8_to_ycbcr_planes(
+/// Converts planar `[0.0, 255.0]` sRGB `f32` channels into YCbCr planes with optional Sharp YUV.
+pub fn planar_srgb_to_ycbcr_planes(
     width: u32,
     height: u32,
-    rgb8: &[u8],
+    rgb: (&[f32], &[f32], &[f32]),
     subsampling: ResolvedSubsampling,
+    use_sharp_yuv: bool,
+    profiler: &mut Profiler,
 ) -> ImagePlanesF32 {
+    let (r_raw, g_raw, b_raw) = rgb;
     let w = width as usize;
     let h = height as usize;
     let (h_samp, v_samp) = subsampling.luma_factors();
@@ -141,33 +137,39 @@ pub fn rgb8_to_ycbcr_planes(
     let mut cb_raw = vec![0.0f32; w * h];
     let mut cr_raw = vec![0.0f32; w * h];
 
-    let (pixels, _) = rgb8.as_chunks::<3>();
-    for (idx, &[r8, g8, b8]) in pixels.iter().enumerate() {
-        let r = f32::from(r8);
-        let g = f32::from(g8);
-        let b = f32::from(b8);
-        // Full-range ITU-R BT.601
-        y_raw[idx] = 0.299 * r + 0.587 * g + 0.114 * b;
-        cb_raw[idx] = 128.0 - 0.168_735_89 * r - 0.331_264_1 * g + 0.5 * b;
-        cr_raw[idx] = 128.0 + 0.5 * r - 0.418_687_59 * g - 0.081_312_41 * b;
-    }
-
-    let y_plane = pad_plane_replicate(&y_raw, w, h, y_pad_w, y_pad_h);
+    profiler.measure(Stage::Color, || {
+        rgb_to_ycbcr_planes(r_raw, g_raw, b_raw, [&mut y_raw, &mut cb_raw, &mut cr_raw]);
+    });
 
     let planes = match subsampling {
-        ResolvedSubsampling::Gray => vec![y_plane],
-        ResolvedSubsampling::Yuv444 => {
-            let cb_plane = pad_plane_replicate(&cb_raw, w, h, y_pad_w, y_pad_h);
-            let cr_plane = pad_plane_replicate(&cr_raw, w, h, y_pad_w, y_pad_h);
-            vec![y_plane, cb_plane, cr_plane]
-        }
+        ResolvedSubsampling::Gray => vec![pad_plane_replicate(&y_raw, w, h, y_pad_w, y_pad_h)],
+        ResolvedSubsampling::Yuv444 => vec![
+            pad_plane_replicate(&y_raw, w, h, y_pad_w, y_pad_h),
+            pad_plane_replicate(&cb_raw, w, h, y_pad_w, y_pad_h),
+            pad_plane_replicate(&cr_raw, w, h, y_pad_w, y_pad_h),
+        ],
         ResolvedSubsampling::Yuv422 => {
             let cw = w.div_ceil(2);
             let c_pad_w = mcu_cols * 8;
-            let cb_sub = downsample_h2(&cb_raw, w, h);
-            let cr_sub = downsample_h2(&cr_raw, w, h);
+            let (cb_sub, cr_sub) = if use_sharp_yuv {
+                profiler.measure(Stage::SharpYuv, || {
+                    sharp_yuv_subsampled(
+                        (r_raw, g_raw, b_raw),
+                        &mut y_raw,
+                        (&cb_raw, &cr_raw),
+                        w,
+                        h,
+                        false,
+                    )
+                })
+            } else {
+                (
+                    downsample_box_h2(&cb_raw, w, h),
+                    downsample_box_h2(&cr_raw, w, h),
+                )
+            };
             vec![
-                y_plane,
+                pad_plane_replicate(&y_raw, w, h, y_pad_w, y_pad_h),
                 pad_plane_replicate(&cb_sub, cw, h, c_pad_w, y_pad_h),
                 pad_plane_replicate(&cr_sub, cw, h, c_pad_w, y_pad_h),
             ]
@@ -177,10 +179,25 @@ pub fn rgb8_to_ycbcr_planes(
             let ch = h.div_ceil(2);
             let c_pad_w = mcu_cols * 8;
             let c_pad_h = mcu_rows * 8;
-            let cb_sub = downsample_h2v2(&cb_raw, w, h);
-            let cr_sub = downsample_h2v2(&cr_raw, w, h);
+            let (cb_sub, cr_sub) = if use_sharp_yuv {
+                profiler.measure(Stage::SharpYuv, || {
+                    sharp_yuv_subsampled(
+                        (r_raw, g_raw, b_raw),
+                        &mut y_raw,
+                        (&cb_raw, &cr_raw),
+                        w,
+                        h,
+                        true,
+                    )
+                })
+            } else {
+                (
+                    downsample_box_h2v2(&cb_raw, w, h),
+                    downsample_box_h2v2(&cr_raw, w, h),
+                )
+            };
             vec![
-                y_plane,
+                pad_plane_replicate(&y_raw, w, h, y_pad_w, y_pad_h),
                 pad_plane_replicate(&cb_sub, cw, ch, c_pad_w, c_pad_h),
                 pad_plane_replicate(&cr_sub, cw, ch, c_pad_w, c_pad_h),
             ]
@@ -197,36 +214,66 @@ pub fn rgb8_to_ycbcr_planes(
     }
 }
 
-fn downsample_h2(src: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let cw = w.div_ceil(2);
-    let mut out = vec![0.0f32; cw * h];
-    for y in 0..h {
-        let row = y * w;
-        let out_row = y * cw;
-        for cx in 0..cw {
-            let x0 = cx * 2;
-            let x1 = (x0 + 1).min(w - 1);
-            out[out_row + cx] = 0.5 * (src[row + x0] + src[row + x1]);
-        }
+/// Converts packed 8-bit sRGB pixels into nominal `[0.0, 255.0]` planar f32 channels.
+#[must_use]
+pub fn unpack_rgb8_to_planar(rgb8: &[u8]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (px, _) = rgb8.as_chunks::<3>();
+    let mut r = Vec::with_capacity(px.len());
+    let mut g = Vec::with_capacity(px.len());
+    let mut b = Vec::with_capacity(px.len());
+    for &[r8, g8, b8] in px {
+        r.push(f32::from(r8));
+        g.push(f32::from(g8));
+        b.push(f32::from(b8));
     }
-    out
+    (r, g, b)
 }
 
-fn downsample_h2v2(src: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let cw = w.div_ceil(2);
-    let ch = h.div_ceil(2);
-    let mut out = vec![0.0f32; cw * ch];
-    for cy in 0..ch {
-        let y0 = cy * 2;
-        let y1 = (y0 + 1).min(h - 1);
-        let r0 = y0 * w;
-        let r1 = y1 * w;
-        let out_row = cy * cw;
-        for cx in 0..cw {
-            let x0 = cx * 2;
-            let x1 = (x0 + 1).min(w - 1);
-            out[out_row + cx] = 0.25 * (src[r0 + x0] + src[r0 + x1] + src[r1 + x0] + src[r1 + x1]);
-        }
+/// Converts packed 16-bit sRGB pixels directly into sub-LSB f32 `[0.0, 255.0]` without u8 truncation.
+#[must_use]
+pub fn unpack_rgb16_to_planar(rgb16: &[u16]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (px, _) = rgb16.as_chunks::<3>();
+    let scale = 255.0 / 65535.0;
+    let mut r = Vec::with_capacity(px.len());
+    let mut g = Vec::with_capacity(px.len());
+    let mut b = Vec::with_capacity(px.len());
+    for &[r16, g16, b16] in px {
+        r.push(f32::from(r16) * scale);
+        g.push(f32::from(g16) * scale);
+        b.push(f32::from(b16) * scale);
     }
-    out
+    (r, g, b)
+}
+
+/// Converts packed linear/sRGB `f32` (`[0.0, 1.0]`) directly into `[0.0, 255.0]` planar channels.
+#[must_use]
+pub fn unpack_rgb_f32_to_planar(rgb_f32: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (px, _) = rgb_f32.as_chunks::<3>();
+    let mut r = Vec::with_capacity(px.len());
+    let mut g = Vec::with_capacity(px.len());
+    let mut b = Vec::with_capacity(px.len());
+    for &[rf, gf, bf] in px {
+        r.push((rf * 255.0).clamp(0.0, 255.0));
+        g.push((gf * 255.0).clamp(0.0, 255.0));
+        b.push((bf * 255.0).clamp(0.0, 255.0));
+    }
+    (r, g, b)
+}
+
+/// Wraps a single luma plane (8-bit or sub-LSB f32) into a 1-component `ImagePlanesF32`.
+#[must_use]
+pub fn gray_f32_to_planes(width: u32, height: u32, gray: &[f32]) -> ImagePlanesF32 {
+    let w = width as usize;
+    let h = height as usize;
+    let mcu_cols = w.div_ceil(8);
+    let mcu_rows = h.div_ceil(8);
+    let y_plane = pad_plane_replicate(gray, w, h, mcu_cols * 8, mcu_rows * 8);
+    ImagePlanesF32 {
+        width,
+        height,
+        mcu_cols,
+        mcu_rows,
+        subsampling: ResolvedSubsampling::Gray,
+        planes: vec![y_plane],
+    }
 }

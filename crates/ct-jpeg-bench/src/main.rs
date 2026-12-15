@@ -389,4 +389,68 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn phase1b_sharp_yuv_improves_saturated_edges_and_preserves_metadata() {
+        let (w, h) = (64u32, 64u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if ((x / 4) + (y / 4)).is_multiple_of(2) {
+                    rgb.extend_from_slice(&[232, 18, 28]);
+                } else {
+                    rgb.extend_from_slice(&[14, 215, 232]);
+                }
+            }
+        }
+
+        let cfg_box = ct_jpeg_core::EncoderConfig {
+            quality: ct_jpeg_core::QualitySpec::Quality(85.0),
+            subsampling: ct_jpeg_core::SubsamplingMode::Yuv420,
+            sharp_yuv: false,
+            ..Default::default()
+        };
+        let cfg_sharp = ct_jpeg_core::EncoderConfig {
+            sharp_yuv: true,
+            ..cfg_box.clone()
+        };
+
+        let jpg_box = ct_jpeg_core::encode_rgb8(w, h, &rgb, &cfg_box).expect("box encode");
+        let jpg_sharp =
+            ct_jpeg_core::encode_rgb8(w, h, &rgb, &cfg_sharp).expect("sharp encode");
+
+        let mut d_box = zune_jpeg::JpegDecoder::new(Cursor::new(&jpg_box));
+        let mut d_sharp = zune_jpeg::JpegDecoder::new(Cursor::new(&jpg_sharp));
+        let px_box = d_box.decode().expect("box decode");
+        let px_sharp = d_sharp.decode().expect("sharp decode");
+
+        let s_box = metrics::evaluate_rgb8(&rgb, &px_box, w, h).expect("box metrics");
+        let s_sharp = metrics::evaluate_rgb8(&rgb, &px_sharp, w, h).expect("sharp metrics");
+
+        assert!(
+            s_sharp.butteraugli < s_box.butteraugli && s_sharp.mean_ciede2000 < s_box.mean_ciede2000,
+            "Sharp YUV expected lower Butteraugli/CIEDE2000: sharp=({:.3}, {:.3}) vs box=({:.3}, {:.3})",
+            s_sharp.butteraugli,
+            s_sharp.mean_ciede2000,
+            s_box.butteraugli,
+            s_box.mean_ciede2000
+        );
+
+        let rgb16: Vec<u16> = rgb.iter().map(|&v| u16::from(v) * 257).collect();
+        let meta = ct_jpeg_core::MetadataPayload {
+            icc_profile: Some(b"TEST_ICC_DATA".to_vec()),
+            exif: Some(b"II*    ".to_vec()),
+            xmp: None,
+        };
+        let cfg_meta = ct_jpeg_core::EncoderConfig {
+            metadata: ct_jpeg_core::MetadataMode::All,
+            ..cfg_sharp
+        };
+        let out16 = ct_jpeg_core::encode_rgb16_with_options(w, h, &rgb16, &cfg_meta, &meta)
+            .expect("rgb16 encode");
+        conformance::verify_jpeg_decoders(&out16.jpeg, w as u16, h as u16, false)
+            .expect("rgb16 decode");
+        assert!(out16.jpeg.windows(12).any(|w| w == b"ICC_PROFILE "));
+        assert!(out16.jpeg.windows(6).any(|w| w == b"Exif  "));
+    }
 }
