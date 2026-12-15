@@ -34,9 +34,8 @@ pub fn compute_deadzone_bias(
         };
 
         let z = if analysis.is_gradient {
-            // Preserve smooth tonal slopes to suppress CAMBI banding
-            (0.45 + 0.03 * band_scale).clamp(0.42, 0.48)
-        } else if analysis.is_edge_protected || m < 1.0 {
+            (0.47 + 0.02 * band_scale).clamp(0.46, 0.49)
+        } else if analysis.is_edge_protected {
             let edge_floor = if analysis.is_edge_protected {
                 0.25
             } else {
@@ -44,14 +43,18 @@ pub fn compute_deadzone_bias(
             };
             let protect = (1.0 - m.min(1.0)).max(edge_floor);
             let gain = if matches!(tune, TuneProfile::Text) {
-                0.18
+                0.12
             } else {
-                0.14
+                0.09
             };
-            (0.5 - protect * gain * band_scale).clamp(0.42, 0.50)
+            (0.5 - protect * gain * band_scale).clamp(0.46, 0.50)
+        } else if analysis.var_min_4x4 < 1.5 {
+            // Suppress stray 1-LSB AC noise in truly flat regions
+            0.54 + 0.04 * band_scale
+        } else if m < 1.0 {
+            0.50
         } else {
-            // Verified isotropic texture/activity masking
-            (0.5 + (m - 1.0) * 0.16 * band_scale).clamp(0.50, max_dz)
+            (0.5 + (m - 1.0) * 0.22 * band_scale).clamp(0.50, max_dz)
         };
         dz[nat_idx] = z;
     }

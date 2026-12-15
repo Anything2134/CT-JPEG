@@ -3,6 +3,7 @@
 
 pub mod deadzone;
 pub mod deringing;
+pub mod trellis;
 
 /// Standard ITU-T T.81 Table A.1 natural-order index (`row * 8 + col`) for zigzag position `k`.
 pub const ZIGZAG_TO_NATURAL: [usize; 64] = [

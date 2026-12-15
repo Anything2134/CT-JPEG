@@ -1,5 +1,7 @@
 //! Length-limited Package-Merge Huffman builder (<=16 bits, phantom all-1s guard),
-//! T.81 BitWriter with 0xFF 0x00 stuffing, and Baseline SOF0 / Progressive SOF2 encoders.
+//! T.81 BitWriter with 0xFF 0x00 stuffing, Baseline SOF0, and Progressive SOF2 (with Ah/Al).
+
+pub mod scan_opt;
 
 use crate::color::{ImagePlanesF32, ResolvedSubsampling};
 use crate::container::{write_dht, write_sos};
@@ -43,7 +45,6 @@ impl HuffmanTable {
             .collect();
 
         if active.is_empty() {
-            // Valid minimal dummy table when a scan emits zero symbols of this class
             let mut bits = [0u8; 17];
             bits[1] = 1;
             let mut codes = [0u16; 256];
@@ -58,7 +59,6 @@ impl HuffmanTable {
             };
         }
 
-        // Phantom symbol at weight 1 (< 2 <= active weights) reserves the deepest all-1s slot
         active.push((1, PHANTOM_SYM));
         active.sort_unstable();
         let m = active.len();
@@ -80,7 +80,6 @@ impl HuffmanTable {
                 arena.push(PmNode::Pair(n0, n1));
                 packages.push((w0 + w1, id));
             }
-            // Merge sorted `leaves` and `packages`
             let mut merged = Vec::with_capacity(leaves.len() + packages.len());
             let mut i = 0;
             let mut j = 0;
@@ -113,7 +112,6 @@ impl HuffmanTable {
             }
         }
 
-        // Drop phantom symbol and collect active symbols sorted by (length, symbol)
         let mut active_lens: Vec<(u8, u8)> = raw_lens[..256]
             .iter()
             .enumerate()
@@ -211,7 +209,6 @@ impl<'a> BitWriter<'a> {
     }
 }
 
-/// Computes `(category_ssss, extra_bits)` for a signed JPEG coefficient/difference.
 #[inline]
 fn encode_ssss_and_bits(val: i16) -> (u8, u16) {
     if val == 0 {
@@ -316,7 +313,6 @@ fn run_baseline_pass(
 
     for mcu_y in 0..planes.mcu_rows {
         for mcu_x in 0..planes.mcu_cols {
-            // Y blocks inside MCU
             for dy in 0..usize::from(yv) {
                 for dx in 0..usize::from(yh) {
                     let by = mcu_y * usize::from(yv) + dy;
@@ -357,12 +353,12 @@ fn run_baseline_pass(
     (dc_freqs, ac_freqs)
 }
 
-/// Encodes optimal 2-pass Baseline JPEG (SOF0) into `out` (DHT + SOS + ECS).
-pub fn encode_baseline_sof0(
-    out: &mut Vec<u8>,
+/// Builds empirical `(dc_tables, ac_tables)` for Pass-2 Trellis Huffman feedback.
+#[must_use]
+pub fn build_empirical_tables(
     planes: &ImagePlanesF32,
     comp_blocks: &[Vec<[i16; 64]>],
-) {
+) -> ([HuffmanTable; 2], [HuffmanTable; 2]) {
     let (dc_freqs, ac_freqs) = run_baseline_pass(planes, comp_blocks, None, None, None);
     let dc_tables = [
         HuffmanTable::from_frequencies(&dc_freqs[0]),
@@ -372,6 +368,16 @@ pub fn encode_baseline_sof0(
         HuffmanTable::from_frequencies(&ac_freqs[0]),
         HuffmanTable::from_frequencies(&ac_freqs[1]),
     ];
+    (dc_tables, ac_tables)
+}
+
+/// Encodes optimal 2-pass Baseline JPEG (SOF0) into `out` (DHT + SOS + ECS).
+pub fn encode_baseline_sof0(
+    out: &mut Vec<u8>,
+    planes: &ImagePlanesF32,
+    comp_blocks: &[Vec<[i16; 64]>],
+) {
+    let (dc_tables, ac_tables) = build_empirical_tables(planes, comp_blocks);
 
     let is_gray = matches!(planes.subsampling, ResolvedSubsampling::Gray);
     write_dht(out, 0, 0, &dc_tables[0]);
@@ -396,6 +402,40 @@ pub fn encode_baseline_sof0(
     );
 }
 
+/// Descriptor for a single progressive SOF2 scan.
+#[derive(Debug, Clone)]
+pub struct ProgressiveScanSpec {
+    pub comps: Vec<u8>,
+    pub ss: u8,
+    pub se: u8,
+    pub ah: u8,
+    pub al: u8,
+}
+
+impl ProgressiveScanSpec {
+    #[must_use]
+    pub fn dc(comps: Vec<u8>, ah: u8, al: u8) -> Self {
+        Self {
+            comps,
+            ss: 0,
+            se: 0,
+            ah,
+            al,
+        }
+    }
+
+    #[must_use]
+    pub fn ac(comp_id: u8, ss: u8, se: u8, ah: u8, al: u8) -> Self {
+        Self {
+            comps: vec![comp_id],
+            ss,
+            se,
+            ah,
+            al,
+        }
+    }
+}
+
 fn emit_eob_run(
     eob_run: u16,
     freqs: &mut [u64; 256],
@@ -418,38 +458,77 @@ fn emit_eob_run(
     }
 }
 
-fn run_progressive_dc_pass(
+fn emit_eob_refine(
+    eob_run: u16,
+    ref_bits: &mut Vec<u16>,
+    freqs: &mut [u64; 256],
+    table: Option<&HuffmanTable>,
+    bw: &mut Option<BitWriter<'_>>,
+) {
+    emit_eob_run(eob_run, freqs, table, bw);
+    if let Some(w) = bw.as_mut() {
+        for &b in ref_bits.iter() {
+            w.put_bits(b, 1);
+        }
+    }
+    ref_bits.clear();
+}
+
+fn run_progressive_dc_first_pass(
     planes: &ImagePlanesF32,
     comp_blocks: &[Vec<[i16; 64]>],
+    comps: &[u8],
+    al: u8,
     dc_tables: Option<&[HuffmanTable; 2]>,
     out: Option<&mut Vec<u8>>,
 ) -> [[u64; 256]; 2] {
     let mut dc_freqs = [[0u64; 256]; 2];
     let mut bw = out.map(BitWriter::new);
     let mut prev_dc = [0i16; 3];
-    let (yh, yv) = planes.subsampling.luma_factors();
-    let y_stride = planes.mcu_cols * usize::from(yh);
-    let is_gray = matches!(planes.subsampling, ResolvedSubsampling::Gray);
 
-    for mcu_y in 0..planes.mcu_rows {
-        for mcu_x in 0..planes.mcu_cols {
-            for dy in 0..usize::from(yv) {
-                for dx in 0..usize::from(yh) {
-                    let by = mcu_y * usize::from(yv) + dy;
-                    let bx = mcu_x * usize::from(yh) + dx;
-                    let dc = comp_blocks[0][by * y_stride + bx][0];
-                    let diff = dc - prev_dc[0];
-                    prev_dc[0] = dc;
-                    emit_dc(&mut bw, &mut dc_freqs[0], dc_tables.map(|t| &t[0]), diff);
-                }
+    if comps.len() == 1 {
+        let cid = usize::from(comps[0] - 1);
+        let plane = &planes.planes[cid];
+        let stride = plane.padded_width / 8;
+        let tbl_idx = if cid == 0 { 0 } else { 1 };
+        for by in 0..plane.blocks_h() {
+            for bx in 0..plane.blocks_w() {
+                let dc = comp_blocks[cid][by * stride + bx][0] >> al;
+                let diff = dc - prev_dc[cid];
+                prev_dc[cid] = dc;
+                emit_dc(
+                    &mut bw,
+                    &mut dc_freqs[tbl_idx],
+                    dc_tables.map(|t| &t[tbl_idx]),
+                    diff,
+                );
             }
-            if !is_gray {
-                let c_idx = mcu_y * planes.mcu_cols + mcu_x;
-                for comp in 1..=2 {
-                    let dc = comp_blocks[comp][c_idx][0];
-                    let diff = dc - prev_dc[comp];
-                    prev_dc[comp] = dc;
-                    emit_dc(&mut bw, &mut dc_freqs[1], dc_tables.map(|t| &t[1]), diff);
+        }
+    } else {
+        let (yh, yv) = planes.subsampling.luma_factors();
+        let y_stride = planes.mcu_cols * usize::from(yh);
+        for mcu_y in 0..planes.mcu_rows {
+            for mcu_x in 0..planes.mcu_cols {
+                for &comp_id in comps {
+                    let cid = usize::from(comp_id - 1);
+                    if cid == 0 {
+                        for dy in 0..usize::from(yv) {
+                            for dx in 0..usize::from(yh) {
+                                let by = mcu_y * usize::from(yv) + dy;
+                                let bx = mcu_x * usize::from(yh) + dx;
+                                let dc = comp_blocks[0][by * y_stride + bx][0] >> al;
+                                let diff = dc - prev_dc[0];
+                                prev_dc[0] = dc;
+                                emit_dc(&mut bw, &mut dc_freqs[0], dc_tables.map(|t| &t[0]), diff);
+                            }
+                        }
+                    } else {
+                        let c_idx = mcu_y * planes.mcu_cols + mcu_x;
+                        let dc = comp_blocks[cid][c_idx][0] >> al;
+                        let diff = dc - prev_dc[cid];
+                        prev_dc[cid] = dc;
+                        emit_dc(&mut bw, &mut dc_freqs[1], dc_tables.map(|t| &t[1]), diff);
+                    }
                 }
             }
         }
@@ -461,6 +540,56 @@ fn run_progressive_dc_pass(
     dc_freqs
 }
 
+fn emit_progressive_dc_refine(
+    out: &mut Vec<u8>,
+    planes: &ImagePlanesF32,
+    comp_blocks: &[Vec<[i16; 64]>],
+    comps: &[u8],
+    ah: u8,
+    al: u8,
+) {
+    let sos_comps: Vec<(u8, u8, u8)> = comps.iter().map(|&c| (c, 0, 0)).collect();
+    write_sos(out, &sos_comps, 0, 0, ah, al);
+    let mut bw = BitWriter::new(out);
+
+    if comps.len() == 1 {
+        let cid = usize::from(comps[0] - 1);
+        let plane = &planes.planes[cid];
+        let stride = plane.padded_width / 8;
+        for by in 0..plane.blocks_h() {
+            for bx in 0..plane.blocks_w() {
+                let bit = ((comp_blocks[cid][by * stride + bx][0] >> al) & 1) as u16;
+                bw.put_bits(bit, 1);
+            }
+        }
+    } else {
+        let (yh, yv) = planes.subsampling.luma_factors();
+        let y_stride = planes.mcu_cols * usize::from(yh);
+        for mcu_y in 0..planes.mcu_rows {
+            for mcu_x in 0..planes.mcu_cols {
+                for &comp_id in comps {
+                    let cid = usize::from(comp_id - 1);
+                    if cid == 0 {
+                        for dy in 0..usize::from(yv) {
+                            for dx in 0..usize::from(yh) {
+                                let by = mcu_y * usize::from(yv) + dy;
+                                let bx = mcu_x * usize::from(yh) + dx;
+                                let bit = ((comp_blocks[0][by * y_stride + bx][0] >> al) & 1) as u16;
+                                bw.put_bits(bit, 1);
+                            }
+                        }
+                    } else {
+                        let c_idx = mcu_y * planes.mcu_cols + mcu_x;
+                        let bit = ((comp_blocks[cid][c_idx][0] >> al) & 1) as u16;
+                        bw.put_bits(bit, 1);
+                    }
+                }
+            }
+        }
+    }
+    bw.flush();
+}
+
 #[derive(Clone, Copy)]
 struct AcScanView<'a> {
     comp_id: u8,
@@ -470,9 +599,11 @@ struct AcScanView<'a> {
     active_rows: usize,
     ss: u8,
     se: u8,
+    ah: u8,
+    al: u8,
 }
 
-fn run_progressive_ac_pass(
+fn run_progressive_ac_first_pass(
     scan: &AcScanView<'_>,
     ac_table: Option<&HuffmanTable>,
     out: Option<&mut Vec<u8>>,
@@ -482,11 +613,23 @@ fn run_progressive_ac_pass(
     let mut eob_run: u16 = 0;
     let ss = usize::from(scan.ss);
     let se = usize::from(scan.se);
+    let al = scan.al;
+
+    #[inline]
+    fn scaled_al(c: i16, al: u8) -> i16 {
+        if c >= 0 {
+            (c >> al) as i16
+        } else {
+            -(((-i32::from(c)) >> al) as i16)
+        }
+    }
 
     for by in 0..scan.active_rows {
         for bx in 0..scan.active_cols {
             let block = &scan.blocks[by * scan.stride_blocks + bx];
-            let last_rel = block[ss..=se].iter().rposition(|&c| c != 0);
+            let last_rel = block[ss..=se]
+                .iter()
+                .rposition(|&c| scaled_al(c, al) != 0);
             let Some(rel_idx) = last_rel else {
                 eob_run += 1;
                 if eob_run == 32_767 {
@@ -503,7 +646,8 @@ fn run_progressive_ac_pass(
 
             let last_nz = ss + rel_idx;
             let mut zero_run = 0u8;
-            for &coeff in &block[ss..=last_nz] {
+            for &raw_coeff in &block[ss..=last_nz] {
+                let coeff = scaled_al(raw_coeff, al);
                 if coeff == 0 {
                     zero_run += 1;
                     continue;
@@ -546,73 +690,225 @@ fn run_progressive_ac_pass(
     freqs
 }
 
-fn emit_progressive_ac_scan(out: &mut Vec<u8>, scan: &AcScanView<'_>) {
-    let freqs = run_progressive_ac_pass(scan, None, None);
-    let table = HuffmanTable::from_frequencies(&freqs);
-    write_dht(out, 1, 0, &table);
-    write_sos(out, &[(scan.comp_id, 0, 0)], scan.ss, scan.se, 0, 0);
-    run_progressive_ac_pass(scan, Some(&table), Some(out));
+fn run_progressive_ac_refine_pass(
+    scan: &AcScanView<'_>,
+    ac_table: Option<&HuffmanTable>,
+    out: Option<&mut Vec<u8>>,
+) -> [u64; 256] {
+    let mut freqs = [0u64; 256];
+    let mut bw = out.map(BitWriter::new);
+    let mut eob_run: u16 = 0;
+    let mut eob_ref_bits: Vec<u16> = Vec::with_capacity(256);
+    let mut blk_ref_bits: Vec<u16> = Vec::with_capacity(64);
+    let ss = usize::from(scan.ss);
+    let se = usize::from(scan.se);
+    let ah = scan.ah;
+    let al = scan.al;
+
+    #[inline]
+    fn was_nz(c: i16, ah: u8) -> bool {
+        (c.unsigned_abs() >> ah) != 0
+    }
+    #[inline]
+    fn newly_nz(c: i16, ah: u8, al: u8) -> bool {
+        let mag = c.unsigned_abs();
+        (mag >> ah) == 0 && (mag >> al) != 0
+    }
+    #[inline]
+    fn ref_bit(c: i16, al: u8) -> u16 {
+        ((c.unsigned_abs() >> al) & 1)
+    }
+
+    for by in 0..scan.active_rows {
+        for bx in 0..scan.active_cols {
+            let block = &scan.blocks[by * scan.stride_blocks + bx];
+            let last_rel = block[ss..=se].iter().rposition(|&c| newly_nz(c, ah, al));
+
+            let Some(rel_idx) = last_rel else {
+                eob_run += 1;
+                for &c in &block[ss..=se] {
+                    if was_nz(c, ah) {
+                        eob_ref_bits.push(ref_bit(c, al));
+                    }
+                }
+                if eob_run == 32_767 {
+                    emit_eob_refine(eob_run, &mut eob_ref_bits, &mut freqs, ac_table, &mut bw);
+                    eob_run = 0;
+                }
+                continue;
+            };
+
+            if eob_run > 0 {
+                emit_eob_refine(eob_run, &mut eob_ref_bits, &mut freqs, ac_table, &mut bw);
+                eob_run = 0;
+            }
+
+            let last_nz = ss + rel_idx;
+            let mut zero_run = 0u8;
+            blk_ref_bits.clear();
+
+            for &c in &block[ss..=last_nz] {
+                if was_nz(c, ah) {
+                    blk_ref_bits.push(ref_bit(c, al));
+                } else if newly_nz(c, ah, al) {
+                    let sym = (zero_run << 4) | 1;
+                    let sign = if c > 0 { 1u16 } else { 0u16 };
+                    if let (Some(w), Some(t)) = (bw.as_mut(), ac_table) {
+                        w.put_huff(t, sym);
+                        w.put_bits(sign, 1);
+                        for &b in &blk_ref_bits {
+                            w.put_bits(b, 1);
+                        }
+                    } else {
+                        freqs[usize::from(sym)] += 1;
+                    }
+                    blk_ref_bits.clear();
+                    zero_run = 0;
+                } else {
+                    zero_run += 1;
+                    if zero_run == 16 {
+                        if let (Some(w), Some(t)) = (bw.as_mut(), ac_table) {
+                            w.put_huff(t, 0xF0);
+                            for &b in &blk_ref_bits {
+                                w.put_bits(b, 1);
+                            }
+                        } else {
+                            freqs[0xF0] += 1;
+                        }
+                        blk_ref_bits.clear();
+                        zero_run = 0;
+                    }
+                }
+            }
+
+            if last_nz < se {
+                eob_run += 1;
+                for &c in &block[(last_nz + 1)..=se] {
+                    if was_nz(c, ah) {
+                        eob_ref_bits.push(ref_bit(c, al));
+                    }
+                }
+                if eob_run == 32_767 {
+                    emit_eob_refine(eob_run, &mut eob_ref_bits, &mut freqs, ac_table, &mut bw);
+                    eob_run = 0;
+                }
+            }
+        }
+    }
+
+    if eob_run > 0 {
+        emit_eob_refine(eob_run, &mut eob_ref_bits, &mut freqs, ac_table, &mut bw);
+    }
+    if let Some(w) = bw {
+        w.flush();
+    }
+    freqs
 }
 
-/// Encodes compliant Progressive JPEG (SOF2) with joint DC + spectral AC scans and `EOBn`.
+fn emit_progressive_ac_scan(out: &mut Vec<u8>, scan: &AcScanView<'_>) {
+    if scan.ah == 0 {
+        let freqs = run_progressive_ac_first_pass(scan, None, None);
+        let table = HuffmanTable::from_frequencies(&freqs);
+        write_dht(out, 1, 0, &table);
+        write_sos(
+            out,
+            &[(scan.comp_id, 0, 0)],
+            scan.ss,
+            scan.se,
+            scan.ah,
+            scan.al,
+        );
+        run_progressive_ac_first_pass(scan, Some(&table), Some(out));
+    } else {
+        let freqs = run_progressive_ac_refine_pass(scan, None, None);
+        let table = HuffmanTable::from_frequencies(&freqs);
+        write_dht(out, 1, 0, &table);
+        write_sos(
+            out,
+            &[(scan.comp_id, 0, 0)],
+            scan.ss,
+            scan.se,
+            scan.ah,
+            scan.al,
+        );
+        run_progressive_ac_refine_pass(scan, Some(&table), Some(out));
+    }
+}
+
+/// Encodes an arbitrary progressive SOF2 scan script into `out`.
+pub fn encode_progressive_script(
+    out: &mut Vec<u8>,
+    planes: &ImagePlanesF32,
+    comp_blocks: &[Vec<[i16; 64]>],
+    script: &[ProgressiveScanSpec],
+) {
+    for spec in script {
+        if spec.ss == 0 && spec.se == 0 {
+            if spec.ah == 0 {
+                let freqs =
+                    run_progressive_dc_first_pass(planes, comp_blocks, &spec.comps, spec.al, None, None);
+                let mut tables = [
+                    HuffmanTable::from_frequencies(&freqs[0]),
+                    HuffmanTable::from_frequencies(&freqs[1]),
+                ];
+                let mut sos_comps = Vec::with_capacity(spec.comps.len());
+                let mut wrote_t0 = false;
+                let mut wrote_t1 = false;
+                for &comp_id in &spec.comps {
+                    let tid = if comp_id == 1 { 0 } else { 1 };
+                    if tid == 0 && !wrote_t0 {
+                        write_dht(out, 0, 0, &tables[0]);
+                        wrote_t0 = true;
+                    } else if tid == 1 && !wrote_t1 {
+                        write_dht(out, 0, 1, &tables[1]);
+                        wrote_t1 = true;
+                    }
+                    sos_comps.push((comp_id, tid, 0));
+                }
+                if !wrote_t0 && !wrote_t1 {
+                    tables[0] = HuffmanTable::from_frequencies(&[0u64; 256]);
+                    write_dht(out, 0, 0, &tables[0]);
+                }
+                write_sos(out, &sos_comps, 0, 0, spec.ah, spec.al);
+                run_progressive_dc_first_pass(
+                    planes,
+                    comp_blocks,
+                    &spec.comps,
+                    spec.al,
+                    Some(&tables),
+                    Some(out),
+                );
+            } else {
+                emit_progressive_dc_refine(out, planes, comp_blocks, &spec.comps, spec.ah, spec.al);
+            }
+        } else {
+            for &comp_id in &spec.comps {
+                let cid = usize::from(comp_id - 1);
+                let plane = &planes.planes[cid];
+                let view = AcScanView {
+                    comp_id,
+                    blocks: &comp_blocks[cid],
+                    stride_blocks: plane.padded_width / 8,
+                    active_cols: plane.blocks_w(),
+                    active_rows: plane.blocks_h(),
+                    ss: spec.ss,
+                    se: spec.se,
+                    ah: spec.ah,
+                    al: spec.al,
+                };
+                emit_progressive_ac_scan(out, &view);
+            }
+        }
+    }
+}
+
+/// Encodes compliant Progressive JPEG (SOF2) using the default canonical scan script.
 pub fn encode_progressive_sof2(
     out: &mut Vec<u8>,
     planes: &ImagePlanesF32,
     comp_blocks: &[Vec<[i16; 64]>],
 ) {
-    let is_gray = matches!(planes.subsampling, ResolvedSubsampling::Gray);
-    let dc_freqs = run_progressive_dc_pass(planes, comp_blocks, None, None);
-    let dc_tables = [
-        HuffmanTable::from_frequencies(&dc_freqs[0]),
-        HuffmanTable::from_frequencies(&dc_freqs[1]),
-    ];
-
-    write_dht(out, 0, 0, &dc_tables[0]);
-    if !is_gray {
-        write_dht(out, 0, 1, &dc_tables[1]);
-    }
-    let dc_comps: Vec<(u8, u8, u8)> = if is_gray {
-        vec![(1, 0, 0)]
-    } else {
-        vec![(1, 0, 0), (2, 1, 0), (3, 1, 0)]
-    };
-    write_sos(out, &dc_comps, 0, 0, 0, 0);
-    run_progressive_dc_pass(planes, comp_blocks, Some(&dc_tables), Some(out));
-
-    // Non-interleaved spectral AC scans use actual ceil(comp_w/8) x ceil(comp_h/8) block grids
-    let y_scan_low = AcScanView {
-        comp_id: 1,
-        blocks: &comp_blocks[0],
-        stride_blocks: planes.planes[0].padded_width / 8,
-        active_cols: planes.planes[0].blocks_w(),
-        active_rows: planes.planes[0].blocks_h(),
-        ss: 1,
-        se: 5,
-    };
-    emit_progressive_ac_scan(out, &y_scan_low);
-
-    if !is_gray {
-        for (comp, comp_data) in comp_blocks.iter().enumerate().skip(1) {
-            let plane = &planes.planes[comp];
-            let c_scan = AcScanView {
-                comp_id: (comp + 1) as u8,
-                blocks: comp_data,
-                stride_blocks: plane.padded_width / 8,
-                active_cols: plane.blocks_w(),
-                active_rows: plane.blocks_h(),
-                ss: 1,
-                se: 63,
-            };
-            emit_progressive_ac_scan(out, &c_scan);
-        }
-    }
-
-    let y_scan_high = AcScanView {
-        ss: 6,
-        se: 63,
-        ..y_scan_low
-    };
-    emit_progressive_ac_scan(out, &y_scan_high);
+    scan_opt::encode_optimal_progressive_sof2(out, planes, comp_blocks, 7);
 }
 
 #[cfg(test)]
@@ -621,7 +917,6 @@ mod tests {
 
     #[test]
     fn package_merge_enforces_depth_16_kraft_and_no_all_ones() {
-        // Adversarial Fibonacci-exponential skew across all 256 symbols
         let mut freqs = [0u64; 256];
         for (i, slot) in freqs.iter_mut().enumerate() {
             let shift = (i / 8).min(48);

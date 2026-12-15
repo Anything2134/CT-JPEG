@@ -2,10 +2,10 @@
 
 //! CT-JPEG Core Encoder Library.
 //!
-//! Phase 1 delivers end-to-end native f32 precision ingestion (8/16/f32/Gray),
-//! linear-light Sharp YUV downsampling, archmage-accelerated AVX2/NEON FDCT & color
-//! kernels, independent Y/Cb/Cr DQTs, Package-Merge <=16b Huffman coding, metadata
-//! passthrough (EXIF/XMP/ICC), and strictly compliant Baseline SOF0 / Progressive SOF2 output.
+//! Unifies native f32 precision ingestion, linear-light Sharp YUV, archmage AVX2/NEON
+//! SIMD kernels, Daala 4x4 + 2x2 Structure Tensor analysis, Overshoot Deringing,
+//! Hybrid Daala-Trellis RDOQ (PSNR-HVS-M + PVQ ac-bias + 1D DC Trellis), and
+//! Progressive Scan Script Optimization under strict ITU-T T.81 compliance.
 
 pub mod analyze;
 pub mod color;
@@ -23,12 +23,17 @@ use color::{
 };
 pub use container::MetadataPayload;
 use container::{write_dqt, write_eoi, write_metadata, write_sof, write_soi_and_jfif};
-use entropy::{encode_baseline_sof0, encode_progressive_sof2};
+use entropy::scan_opt::encode_optimal_progressive_sof2;
+use entropy::{build_empirical_tables, encode_baseline_sof0};
 use prof::{Profiler, Stage, StageReport};
 use psycho::{apply_sub_lsb_gradient_dither, gradient_dither_amplitude};
 use quantize::build_quant_tables;
 use quantize::deadzone::{compute_deadzone_bias, quantize_block_deadzone};
 use quantize::deringing::apply_overshoot_deringing;
+use quantize::trellis::{
+    TrellisPlaneConfig, TrellisRateModel, compute_lambda_base, trellis_optimize_dc_sequence,
+    trellis_quantize_ac_block,
+};
 use rayon::prelude::*;
 use thiserror::Error;
 use transform::fdct_8x8;
@@ -331,7 +336,7 @@ pub fn plan_pipeline(
     })
 }
 
-struct PlaneEncodeParams<'a> {
+struct PlaneWorkParams<'a> {
     comp_id: u8,
     is_chroma: bool,
     qtable: &'a [u16; 64],
@@ -341,55 +346,216 @@ struct PlaneEncodeParams<'a> {
     dither_amp: f32,
     deringing_strength: f32,
     tune: TuneProfile,
+    ac_bias: f32,
+    use_trellis: bool,
+    cache_dct: bool,
 }
 
-fn process_plane_blocks(plane: &PlaneF32, params: &PlaneEncodeParams<'_>) -> Vec<[i16; 64]> {
+struct PlanePassResult {
+    blocks: Vec<[i16; 64]>,
+    dcts: Option<Vec<[f32; 64]>>,
+    analyses: Vec<BlockAnalysis>,
+}
+
+fn transform_and_quantize_plane(
+    plane: &PlaneF32,
+    params: &PlaneWorkParams<'_>,
+    rate_model: &TrellisRateModel,
+    lambda_base: f32,
+) -> PlanePassResult {
     let bx_count = plane.padded_width / 8;
     let by_count = plane.padded_height / 8;
     let total_blocks = bx_count * by_count;
+
     let mut blocks = vec![[0i16; 64]; total_blocks];
+    let mut analyses = vec![BlockAnalysis::default(); total_blocks];
+    let mut dcts = if params.cache_dct {
+        Some(vec![[0.0f32; 64]; total_blocks])
+    } else {
+        None
+    };
 
+    let trellis_cfg = TrellisPlaneConfig {
+        is_chroma: params.is_chroma,
+        qtable_natural: params.qtable,
+        rate_model,
+        lambda_base,
+        ac_bias: params.ac_bias,
+        tune: params.tune,
+    };
+
+    if let Some(dct_buf) = dcts.as_mut() {
+        blocks
+            .par_chunks_mut(bx_count)
+            .zip(dct_buf.par_chunks_mut(bx_count))
+            .zip(analyses.par_chunks_mut(bx_count))
+            .enumerate()
+            .for_each(|(by, ((row_blk, row_dct), row_an))| {
+                for bx in 0..bx_count {
+                    let analysis = if params.is_chroma {
+                        chroma_block_analysis(
+                            params.y_analysis,
+                            params.y_stride_blocks,
+                            bx,
+                            by,
+                            params.subsampling,
+                        )
+                    } else {
+                        params.y_analysis[by * bx_count + bx]
+                    };
+                    row_an[bx] = analysis;
+
+                    let mut spatial = plane.extract_block_shifted(bx, by);
+                    if analysis.is_gradient && params.dither_amp > 0.0 {
+                        apply_sub_lsb_gradient_dither(
+                            &mut spatial,
+                            params.comp_id,
+                            bx,
+                            by,
+                            params.dither_amp,
+                        );
+                    }
+                    if !params.is_chroma && analysis.is_overshoot_candidate {
+                        apply_overshoot_deringing(
+                            &mut spatial,
+                            params.qtable,
+                            params.deringing_strength,
+                        );
+                    }
+
+                    let dct = fdct_8x8(&spatial);
+                    row_dct[bx] = dct;
+                    row_blk[bx] = if params.use_trellis {
+                        trellis_quantize_ac_block(&dct, &analysis, &trellis_cfg)
+                    } else {
+                        let dz = compute_deadzone_bias(&analysis, params.is_chroma, params.tune);
+                        quantize_block_deadzone(&dct, params.qtable, &dz)
+                    };
+                }
+            });
+    } else {
+        blocks
+            .par_chunks_mut(bx_count)
+            .zip(analyses.par_chunks_mut(bx_count))
+            .enumerate()
+            .for_each(|(by, (row_blk, row_an))| {
+                for bx in 0..bx_count {
+                    let analysis = if params.is_chroma {
+                        chroma_block_analysis(
+                            params.y_analysis,
+                            params.y_stride_blocks,
+                            bx,
+                            by,
+                            params.subsampling,
+                        )
+                    } else {
+                        params.y_analysis[by * bx_count + bx]
+                    };
+                    row_an[bx] = analysis;
+
+                    let mut spatial = plane.extract_block_shifted(bx, by);
+                    if analysis.is_gradient && params.dither_amp > 0.0 {
+                        apply_sub_lsb_gradient_dither(
+                            &mut spatial,
+                            params.comp_id,
+                            bx,
+                            by,
+                            params.dither_amp,
+                        );
+                    }
+                    if !params.is_chroma && analysis.is_overshoot_candidate {
+                        apply_overshoot_deringing(
+                            &mut spatial,
+                            params.qtable,
+                            params.deringing_strength,
+                        );
+                    }
+
+                    let dct = fdct_8x8(&spatial);
+                    row_blk[bx] = if params.use_trellis {
+                        trellis_quantize_ac_block(&dct, &analysis, &trellis_cfg)
+                    } else {
+                        let dz = compute_deadzone_bias(&analysis, params.is_chroma, params.tune);
+                        quantize_block_deadzone(&dct, params.qtable, &dz)
+                    };
+                }
+            });
+    }
+
+    PlanePassResult {
+        blocks,
+        dcts,
+        analyses,
+    }
+}
+
+fn requantize_ac_with_empirical_rates(
+    dcts: &[[f32; 64]],
+    analyses: &[BlockAnalysis],
+    cfg: &TrellisPlaneConfig<'_>,
+    blocks: &mut [[i16; 64]],
+) {
     blocks
-        .par_chunks_mut(bx_count)
-        .enumerate()
-        .for_each(|(by, row_blocks)| {
-            for (bx, dst) in row_blocks.iter_mut().enumerate() {
-                let analysis = if params.is_chroma {
-                    chroma_block_analysis(
-                        params.y_analysis,
-                        params.y_stride_blocks,
-                        bx,
-                        by,
-                        params.subsampling,
-                    )
-                } else {
-                    params.y_analysis[by * bx_count + bx]
-                };
-
-                let mut spatial = plane.extract_block_shifted(bx, by);
-                if analysis.is_gradient && params.dither_amp > 0.0 {
-                    apply_sub_lsb_gradient_dither(
-                        &mut spatial,
-                        params.comp_id,
-                        bx,
-                        by,
-                        params.dither_amp,
-                    );
-                }
-                if !params.is_chroma && analysis.is_overshoot_candidate {
-                    apply_overshoot_deringing(
-                        &mut spatial,
-                        params.qtable,
-                        params.deringing_strength,
-                    );
-                }
-
-                let dct = fdct_8x8(&spatial);
-                let dz = compute_deadzone_bias(&analysis, params.is_chroma, params.tune);
-                *dst = quantize_block_deadzone(&dct, params.qtable, &dz);
-            }
+        .par_iter_mut()
+        .zip(dcts.par_iter())
+        .zip(analyses.par_iter())
+        .for_each(|((dst, dct), analysis)| {
+            *dst = trellis_quantize_ac_block(dct, analysis, cfg);
         });
-    blocks
+}
+
+fn optimize_dc_for_component(
+    plane: &PlaneF32,
+    q_dc: u16,
+    lambda_dc: f32,
+    rate_model: &TrellisRateModel,
+    dcts: Option<&[[f32; 64]]>,
+    blocks: &mut [[i16; 64]],
+    scan_order_indices: &[usize],
+) {
+    let raw_dcs: Vec<f32> = if let Some(dct_slice) = dcts {
+        scan_order_indices
+            .iter()
+            .map(|&idx| dct_slice[idx][0])
+            .collect()
+    } else {
+        let bx_count = plane.padded_width / 8;
+        scan_order_indices
+            .iter()
+            .map(|&idx| {
+                let bx = idx % bx_count;
+                let by = idx / bx_count;
+                let spatial = plane.extract_block_shifted(bx, by);
+                // Orthonormal DC = sum(spatial) / 8.0 (avoids full 2D FDCT just for DC)
+                spatial.iter().sum::<f32>() * 0.125
+            })
+            .collect()
+    };
+
+    let opt_dcs = trellis_optimize_dc_sequence(&raw_dcs, q_dc, lambda_dc, rate_model);
+    for (&idx, &new_dc) in scan_order_indices.iter().zip(opt_dcs.iter()) {
+        blocks[idx][0] = new_dc;
+    }
+}
+
+fn build_luma_mcu_scan_order(planes: &ImagePlanesF32) -> Vec<usize> {
+    let (yh, yv) = planes.subsampling.luma_factors();
+    let yh = usize::from(yh);
+    let yv = usize::from(yv);
+    let y_stride = planes.mcu_cols * yh;
+    let mut order = Vec::with_capacity(planes.mcu_cols * planes.mcu_rows * yh * yv);
+    for mcu_y in 0..planes.mcu_rows {
+        for mcu_x in 0..planes.mcu_cols {
+            for dy in 0..yv {
+                for dx in 0..yh {
+                    let by = mcu_y * yv + dy;
+                    let bx = mcu_x * yh + dx;
+                    order.push(by * y_stride + bx);
+                }
+            }
+        }
+    }
+    order
 }
 
 fn run_in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> Result<R, EncodeError> {
@@ -419,9 +585,17 @@ fn encode_planes_internal(
 
     let qtables = build_quant_tables(effective_distance);
     let dither_amp = gradient_dither_amplitude(effective_distance, config.tune);
-    let comp_blocks = profiler.measure(Stage::Fdct, || {
+    let use_trellis = config.speed <= 6;
+    let use_pass2_feedback = config.speed <= 2;
+
+    let y_rate_p1 = TrellisRateModel::standard_annex_k(false);
+    let c_rate_p1 = TrellisRateModel::standard_annex_k(true);
+    let y_lambda = compute_lambda_base(&qtables.y, false, config.tune);
+    let c_lambda = compute_lambda_base(&qtables.cb, true, config.tune);
+
+    let mut pass_results = profiler.measure(Stage::Fdct, || {
         run_in_pool(config.threads, || {
-            let y_params = PlaneEncodeParams {
+            let y_params = PlaneWorkParams {
                 comp_id: 0,
                 is_chroma: false,
                 qtable: &qtables.y,
@@ -431,53 +605,163 @@ fn encode_planes_internal(
                 dither_amp,
                 deringing_strength: config.deringing_strength,
                 tune: config.tune,
+                ac_bias: config.ac_bias,
+                use_trellis,
+                cache_dct: use_trellis && use_pass2_feedback,
             };
-            let y_blocks = process_plane_blocks(&planes.planes[0], &y_params);
+            let y_res =
+                transform_and_quantize_plane(&planes.planes[0], &y_params, &y_rate_p1, y_lambda);
             if matches!(planes.subsampling, ResolvedSubsampling::Gray) {
-                vec![y_blocks]
+                vec![y_res]
             } else {
-                let cb_params = PlaneEncodeParams {
+                let cb_params = PlaneWorkParams {
                     comp_id: 1,
                     is_chroma: true,
                     qtable: &qtables.cb,
                     deringing_strength: 0.0,
                     ..y_params
                 };
-                let cr_params = PlaneEncodeParams {
+                let cr_params = PlaneWorkParams {
                     comp_id: 2,
                     qtable: &qtables.cr,
                     ..cb_params
                 };
-                let cb_blocks = process_plane_blocks(&planes.planes[1], &cb_params);
-                let cr_blocks = process_plane_blocks(&planes.planes[2], &cr_params);
-                vec![y_blocks, cb_blocks, cr_blocks]
+                let cb_res = transform_and_quantize_plane(
+                    &planes.planes[1],
+                    &cb_params,
+                    &c_rate_p1,
+                    c_lambda,
+                );
+                let cr_res = transform_and_quantize_plane(
+                    &planes.planes[2],
+                    &cr_params,
+                    &c_rate_p1,
+                    c_lambda,
+                );
+                vec![y_res, cb_res, cr_res]
             }
         })
     })?;
 
+    if use_trellis {
+        profiler.measure(Stage::Trellis, || -> Result<(), EncodeError> {
+            // Optional Pass-2 empirical Huffman rate feedback (--speed 0..2)
+            let (y_rate_final, c_rate_final) = if use_pass2_feedback {
+                let pass1_blocks: Vec<Vec<[i16; 64]>> =
+                    pass_results.iter().map(|r| r.blocks.clone()).collect();
+                let (dc_tbls, ac_tbls) = build_empirical_tables(&planes, &pass1_blocks);
+                let yr = TrellisRateModel::from_huffman_tables(&dc_tbls[0], &ac_tbls[0]);
+                let cr = TrellisRateModel::from_huffman_tables(&dc_tbls[1], &ac_tbls[1]);
+
+                run_in_pool(config.threads, || {
+                    let y_cfg = TrellisPlaneConfig {
+                        is_chroma: false,
+                        qtable_natural: &qtables.y,
+                        rate_model: &yr,
+                        lambda_base: y_lambda,
+                        ac_bias: config.ac_bias,
+                        tune: config.tune,
+                    };
+                    if let Some(y_dcts) = pass_results[0].dcts.as_deref() {
+                        requantize_ac_with_empirical_rates(
+                            y_dcts,
+                            &pass_results[0].analyses,
+                            &y_cfg,
+                            &mut pass_results[0].blocks,
+                        );
+                    }
+                    if pass_results.len() == 3 {
+                        for (comp, qtable) in [(1usize, &qtables.cb), (2usize, &qtables.cr)] {
+                            let c_cfg = TrellisPlaneConfig {
+                                is_chroma: true,
+                                qtable_natural: qtable,
+                                rate_model: &cr,
+                                lambda_base: c_lambda,
+                                ac_bias: config.ac_bias,
+                                tune: config.tune,
+                            };
+                            if let Some(c_dcts) = pass_results[comp].dcts.as_deref() {
+                                requantize_ac_with_empirical_rates(
+                                    c_dcts,
+                                    &pass_results[comp].analyses,
+                                    &c_cfg,
+                                    &mut pass_results[comp].blocks,
+                                );
+                            }
+                        }
+                    }
+                })?;
+                (yr, cr)
+            } else {
+                (y_rate_p1.clone(), c_rate_p1.clone())
+            };
+
+            // 1D DPCM DC Trellis in exact interleaved MCU scan order
+            let y_order = build_luma_mcu_scan_order(&planes);
+            let (y_res, rest) = pass_results.split_at_mut(1);
+            optimize_dc_for_component(
+                &planes.planes[0],
+                qtables.y[0],
+                y_lambda * 0.65,
+                &y_rate_final,
+                y_res[0].dcts.as_deref(),
+                &mut y_res[0].blocks,
+                &y_order,
+            );
+            if rest.len() == 2 {
+                let c_order: Vec<usize> = (0..rest[0].blocks.len()).collect();
+                optimize_dc_for_component(
+                    &planes.planes[1],
+                    qtables.cb[0],
+                    c_lambda * 0.65,
+                    &c_rate_final,
+                    rest[0].dcts.as_deref(),
+                    &mut rest[0].blocks,
+                    &c_order,
+                );
+                let c2_order: Vec<usize> = (0..rest[1].blocks.len()).collect();
+                optimize_dc_for_component(
+                    &planes.planes[2],
+                    qtables.cr[0],
+                    c_lambda * 0.65,
+                    &c_rate_final,
+                    rest[1].dcts.as_deref(),
+                    &mut rest[1].blocks,
+                    &c2_order,
+                );
+            }
+            Ok(())
+        })?;
+    }
+
+    let comp_blocks: Vec<Vec<[i16; 64]>> =
+        pass_results.into_iter().map(|r| r.blocks).collect();
+
     let mut jpeg = Vec::with_capacity((planes.width as usize * planes.height as usize) / 4 + 1024);
-    profiler.measure(Stage::Bitpack, || {
-        write_soi_and_jfif(&mut jpeg);
-        write_metadata(&mut jpeg, config.metadata, meta);
-        write_dqt(&mut jpeg, 0, &qtables.y);
-        if !matches!(planes.subsampling, ResolvedSubsampling::Gray) {
-            write_dqt(&mut jpeg, 1, &qtables.cb);
-            write_dqt(&mut jpeg, 2, &qtables.cr);
-        }
-        write_sof(
-            &mut jpeg,
-            config.progressive,
-            planes.width as u16,
-            planes.height as u16,
-            planes.subsampling,
-        );
-        if config.progressive {
-            encode_progressive_sof2(&mut jpeg, &planes, &comp_blocks);
-        } else {
+    write_soi_and_jfif(&mut jpeg);
+    write_metadata(&mut jpeg, config.metadata, meta);
+    write_dqt(&mut jpeg, 0, &qtables.y);
+    if !matches!(planes.subsampling, ResolvedSubsampling::Gray) {
+        write_dqt(&mut jpeg, 1, &qtables.cb);
+        write_dqt(&mut jpeg, 2, &qtables.cr);
+    }
+    write_sof(
+        &mut jpeg,
+        config.progressive,
+        planes.width as u16,
+        planes.height as u16,
+        planes.subsampling,
+    );
+    if config.progressive {
+        profiler.measure(Stage::ScanOpt, || {
+            encode_optimal_progressive_sof2(&mut jpeg, &planes, &comp_blocks, config.speed);
+        });
+    } else {
+        profiler.measure(Stage::Bitpack, || {
             encode_baseline_sof0(&mut jpeg, &planes, &comp_blocks);
-        }
-        write_eoi(&mut jpeg);
-    });
+        });
+    }
+    write_eoi(&mut jpeg);
 
     Ok(EncodeOutput {
         jpeg,
@@ -651,24 +935,31 @@ mod tests {
                 rgb.push(((x * 13 + y * 2) % 256) as u8);
             }
         }
-        for progressive in [false, true] {
-            let c1 = EncoderConfig {
-                progressive,
-                threads: 1,
-                profile: true,
-                ..Default::default()
-            };
-            let c4 = EncoderConfig {
-                progressive,
-                threads: 4,
-                profile: true,
-                ..Default::default()
-            };
-            let o1 = encode_rgb8_with_report(w, h, &rgb, &c1).expect("1-thread encode");
-            let o4 = encode_rgb8_with_report(w, h, &rgb, &c4).expect("4-thread encode");
-            assert_eq!(o1.jpeg, o4.jpeg, "thread non-determinism detected");
-            assert_eq!(&o1.jpeg[..2], &[0xFF, 0xD8]);
-            assert_eq!(&o1.jpeg[o1.jpeg.len() - 2..], &[0xFF, 0xD9]);
+        for speed in [1u8, 4, 8] {
+            for progressive in [false, true] {
+                let c1 = EncoderConfig {
+                    speed,
+                    progressive,
+                    threads: 1,
+                    profile: true,
+                    ..Default::default()
+                };
+                let c4 = EncoderConfig {
+                    speed,
+                    progressive,
+                    threads: 4,
+                    profile: true,
+                    ..Default::default()
+                };
+                let o1 = encode_rgb8_with_report(w, h, &rgb, &c1).expect("1-thread encode");
+                let o4 = encode_rgb8_with_report(w, h, &rgb, &c4).expect("4-thread encode");
+                assert_eq!(
+                    o1.jpeg, o4.jpeg,
+                    "thread non-determinism detected at speed={speed}"
+                );
+                assert_eq!(&o1.jpeg[..2], &[0xFF, 0xD8]);
+                assert_eq!(&o1.jpeg[o1.jpeg.len() - 2..], &[0xFF, 0xD9]);
+            }
         }
     }
 }

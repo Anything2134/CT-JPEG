@@ -170,7 +170,7 @@ pub fn analyze_block(
         (min_v <= 0.5 && max_v >= 20.0) || (max_v >= 254.5 && min_v <= 235.0);
 
     // Daala log-activity sensitivity curve anchored around 1.0
-    let mut m = 0.62 + 0.42 * (1.0 + var_min * 0.04).ln();
+    let mut m = 0.90 + 0.32 * (1.0 + var_min * 0.06).ln();
 
     // Weber dark-shadow sensitivity guard (shadow blotches are highly visible)
     if mean_luma < 48.0 {

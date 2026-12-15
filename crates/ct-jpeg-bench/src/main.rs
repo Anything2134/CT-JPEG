@@ -522,4 +522,57 @@ mod tests {
         conformance::verify_jpeg_decoders(&j_dark.jpeg, w as u16, h as u16, false)
             .expect("dark16 decode");
     }
+    #[test]
+    fn phase3_trellis_and_scan_opt_save_bits_and_pass_all_decoders() {
+        let dims = [(33u32, 29u32), (64, 64)];
+        for (w, h) in dims {
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let tex = (((x * 7) ^ (y * 13)) % 23) as u8;
+                    let r = (40 + ((x * 2) % 120) as u8).saturating_add(tex);
+                    let g = (60 + ((y * 3) % 110) as u8).saturating_add(tex / 2);
+                    let b = (80 + (((x + y) * 2) % 90) as u8).saturating_add(tex);
+                    rgb.extend_from_slice(&[r, g, b]);
+                }
+            }
+
+            let cfg_fast = ct_jpeg_core::EncoderConfig {
+                quality: ct_jpeg_core::QualitySpec::Quality(85.0),
+                speed: 8,
+                threads: 1,
+                ..Default::default()
+            };
+            let cfg_trellis = ct_jpeg_core::EncoderConfig {
+                speed: 4,
+                ..cfg_fast.clone()
+            };
+            let cfg_deep = ct_jpeg_core::EncoderConfig {
+                speed: 1,
+                ..cfg_fast.clone()
+            };
+
+            let j_fast = ct_jpeg_core::encode_rgb8(w, h, &rgb, &cfg_fast).expect("fast encode");
+            let j_trellis =
+                ct_jpeg_core::encode_rgb8(w, h, &rgb, &cfg_trellis).expect("trellis encode");
+            let j_deep = ct_jpeg_core::encode_rgb8(w, h, &rgb, &cfg_deep).expect("deep encode");
+
+            conformance::verify_jpeg_decoders(&j_fast, w as u16, h as u16, false)
+                .expect("fast decode");
+            conformance::verify_jpeg_decoders(&j_trellis, w as u16, h as u16, false)
+                .expect("trellis decode");
+            conformance::verify_jpeg_decoders(&j_deep, w as u16, h as u16, false)
+                .expect("deep decode");
+
+            if (w, h) == (64, 64) {
+                assert!(
+                    j_trellis.len() < j_fast.len() && j_deep.len() <= j_trellis.len() + 64,
+                    "expected Trellis + ScanOpt byte savings: fast={} trellis={} deep={}",
+                    j_fast.len(),
+                    j_trellis.len(),
+                    j_deep.len()
+                );
+            }
+        }
+    }
 }

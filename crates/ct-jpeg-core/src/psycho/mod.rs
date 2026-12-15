@@ -1,6 +1,8 @@
 //! Psychovisual perceptual helpers: deterministic SplitMix64 sub-LSB gradient dithering
 //! for CAMBI contour banding suppression (Invariants III & V).
 
+pub mod psnr_hvs_m;
+
 use crate::TuneProfile;
 
 const SPLITMIX_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
