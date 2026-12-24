@@ -128,8 +128,26 @@ class CvvdpEvaluator:
         self._np = np
         self._pycvvdp = pycvvdp
         self.display_name = display_name
+        cfg_file = (
+            Path(__file__).resolve().parent.parent / "ci" / "cvvdp" / "display_models_ct.json"
+        )
+        config_paths: list[str] | None = None
+        if cfg_file.is_file():
+            try:
+                custom_models = json.loads(cfg_file.read_text(encoding="utf-8"))
+                if display_name in custom_models:
+                    config_paths = [str(cfg_file)]
+            except Exception as exc:
+                print(f"[warn] failed to parse `{cfg_file}`: {exc}", file=sys.stderr)
+
         try:
-            self._metric = pycvvdp.cvvdp(display_name=display_name)
+            if config_paths is not None:
+                self._metric = pycvvdp.cvvdp(
+                    display_name=display_name,
+                    config_paths=config_paths,
+                )
+            else:
+                self._metric = pycvvdp.cvvdp(display_name=display_name)
         except Exception as exc:
             if display_name == "standard_fhd":
                 raise

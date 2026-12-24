@@ -104,8 +104,14 @@ jobs:
             --index-url https://download.pytorch.org/whl/cpu \
             torch torchvision
           ~/.local/cvvdp-venv/bin/pip install --no-cache-dir pillow cvvdp
-          CVVDP_PATH="$PWD/ci/cvvdp" ~/.local/cvvdp-venv/bin/python \
-            -c "import pycvvdp; pycvvdp.cvvdp(display_name='${{ inputs.cvvdp_display }}'); print('CVVDP ready')"
+          ~/.local/cvvdp-venv/bin/python - <<'CHECK_PY'
+          import json, pathlib, pycvvdp
+          disp = "${{ inputs.cvvdp_display }}"
+          cfg = pathlib.Path("ci/cvvdp/display_models_ct.json").resolve()
+          use_cfg = [str(cfg)] if cfg.is_file() and disp in json.loads(cfg.read_text(encoding="utf-8")) else None
+          pycvvdp.cvvdp(display_name=disp, config_paths=use_cfg)
+          print(f"CVVDP ready (display={disp}, config_paths={use_cfg})")
+          CHECK_PY
 
       - name: Build CT-JPEG workspace in release mode
         run: cargo build --release --workspace
@@ -114,8 +120,6 @@ jobs:
         run: bash scripts/prepare_corpus.sh
 
       - name: Run exclusive XYB comparison benchmark
-        env:
-          CVVDP_PATH: "${{ github.workspace }}/ci/cvvdp"
         run: |
           PY_BIN="python3"
           EXTRA_ARGS=""
