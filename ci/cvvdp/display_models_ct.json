@@ -1,0 +1,11 @@
+{
+  "ct_strict_sdr": {
+    "name": "Strict close-viewing SDR inspection display (20 PPD, 300 cd/m^2, 50 lux)",
+    "resolution": [1920, 1080],
+    "pixels_per_degree": 20.0,
+    "max_luminance": 300,
+    "contrast": 5000,
+    "E_ambient": 50,
+    "source": "none"
+  }
+}

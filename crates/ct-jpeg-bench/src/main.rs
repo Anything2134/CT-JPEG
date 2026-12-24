@@ -48,6 +48,8 @@ enum BenchCmd {
     ExportY4m { input: PathBuf, output: PathBuf },
     /// Verifies bit-exact SHA-256 determinism between two encoded JPEG files.
     CheckDeterminism { file_a: PathBuf, file_b: PathBuf },
+    /// Decodes an image to RGB8 PNG applying embedded ICC -> sRGB when present.
+    DecodeSrgb { input: PathBuf, output: PathBuf },
 }
 
 fn make_synthetic_gradient_and_edges(width: u32, height: u32) -> Vec<u8> {
@@ -78,6 +80,48 @@ fn encode_reference_baseline_jpeg(rgb: &[u8], width: u32, height: u32, quality: 
     enc.write_image(rgb, width, height, image::ExtendedColorType::Rgb8)
         .expect("reference baseline JPEG encode");
     out
+}
+
+fn decode_to_srgb_png(input: &Path, output: &Path) -> Result<(), String> {
+    use image::ImageDecoder as _;
+
+    let bytes = std::fs::read(input).map_err(|e| e.to_string())?;
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8]);
+
+    if is_jpeg
+        && let Ok(mut idec) = image::codecs::jpeg::JpegDecoder::new(Cursor::new(&bytes))
+        && let Ok(Some(icc)) = idec.icc_profile()
+        && !icc.is_empty()
+    {
+        let mut zdec = zune_jpeg::JpegDecoder::new(Cursor::new(&bytes));
+        let raw = zdec.decode().map_err(|e| format!("{e:?}"))?;
+        let info = zdec.info().ok_or_else(|| "missing JPEG info".to_owned())?;
+        let expected_rgb = usize::from(info.width) * usize::from(info.height) * 3;
+        if raw.len() == expected_rgb {
+            let src_prof = moxcms::ColorProfile::new_from_slice(&icc)
+                .map_err(|e| format!("ICC parse error: {e:?}"))?;
+            let dst_prof = moxcms::ColorProfile::new_srgb();
+            let xform = src_prof
+                .create_transform_8bit(
+                    &dst_prof,
+                    moxcms::Layout::Rgb8,
+                    moxcms::TransformOptions::default(),
+                )
+                .map_err(|e| format!("ICC transform error: {e:?}"))?;
+            let mut srgb = vec![0u8; raw.len()];
+            xform
+                .transform(&raw, &mut srgb)
+                .map_err(|e| format!("ICC apply error: {e:?}"))?;
+            let img = image::RgbImage::from_raw(u32::from(info.width), u32::from(info.height), srgb)
+                .ok_or_else(|| "decoded buffer size mismatch".to_owned())?;
+            return img.save(output).map_err(|e| e.to_string());
+        }
+    }
+
+    let img = image::load_from_memory(&bytes)
+        .map_err(|e| e.to_string())?
+        .to_rgb8();
+    img.save(output).map_err(|e| e.to_string())
 }
 
 fn write_ppm_p6(path: &Path, rgb: &[u8], width: u32, height: u32) -> std::io::Result<()> {
@@ -313,6 +357,13 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        BenchCmd::DecodeSrgb { input, output } => {
+            if let Err(e) = decode_to_srgb_png(&input, &output) {
+                eprintln!("error decoding `{}` to sRGB PNG: {e}", input.display());
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
         }
     }
 }
@@ -618,7 +669,9 @@ mod tests {
             )
             .expect("create XYB -> sRGB transform");
         let mut srgb_out = vec![0u8; raw_xyb.len()];
-        xform.transform(&raw_xyb, &mut srgb_out).expect("transform XYB");
+        xform
+            .transform(&raw_xyb, &mut srgb_out)
+            .expect("transform XYB");
 
         let scores = metrics::evaluate_rgb8(&rgb, &srgb_out, w, h).expect("xyb metrics");
         assert!(

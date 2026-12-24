@@ -811,18 +811,15 @@ fn encode_planar_rgb(
     let (mut r, mut g, mut b) = rgb;
     if config.source_repair_auto {
         profiler.measure(Stage::Analyze, || {
-            let _ = repair_source_if_needed(
-                width as usize,
-                height as usize,
-                &mut r,
-                &mut g,
-                &mut b,
-            );
+            let _ =
+                repair_source_if_needed(width as usize, height as usize, &mut r, &mut g, &mut b);
         });
     }
 
     let planes = if matches!(config.colorspace, ColorSpaceMode::Xyb) {
-        profiler.measure(Stage::Color, || srgb_to_xyb_planes(width, height, (&r, &g, &b)))
+        profiler.measure(Stage::Color, || {
+            srgb_to_xyb_planes(width, height, (&r, &g, &b))
+        })
     } else {
         let sub = detect_auto_subsampling(
             config.subsampling,

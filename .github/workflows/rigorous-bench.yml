@@ -11,10 +11,19 @@ on:
         description: "Max images per domain scored with CVVDP (0 = ALL)"
         required: false
         default: "4"
+      cvvdp_display:
+        description: "CVVDP display model (ct_strict_sdr, standard_fhd, standard_4k)"
+        required: false
+        default: "ct_strict_sdr"
       speeds:
         description: "Comma-separated CT-JPEG --speed tiers to benchmark"
         required: false
         default: "8,4,1"
+      include_reencode:
+        description: "Re-compress Domain 5 JPEGs and check for generational anomalies"
+        type: boolean
+        required: false
+        default: true
       enable_cvvdp:
         description: "Install CPU PyTorch + cvvdp (AGPL-3.0 external tool) for JOD scoring"
         type: boolean
@@ -40,7 +49,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libjpeg-turbo-progs libraw-bin python3 python3-venv python3-pil
+            libjpeg-turbo-progs libraw-bin python3 python3-venv python3-pil time
 
       - name: Restore cached reference encoders & VMAF CLI
         uses: actions/cache@v5
@@ -56,9 +65,12 @@ jobs:
         run: |
           python3 -m venv ~/.local/cvvdp-venv
           ~/.local/cvvdp-venv/bin/pip install --upgrade pip
-          ~/.local/cvvdp-venv/bin/pip install --no-cache-dir             --index-url https://download.pytorch.org/whl/cpu             torch torchvision
+          ~/.local/cvvdp-venv/bin/pip install --no-cache-dir \
+            --index-url https://download.pytorch.org/whl/cpu \
+            torch torchvision
           ~/.local/cvvdp-venv/bin/pip install --no-cache-dir pillow cvvdp
-          ~/.local/cvvdp-venv/bin/python -c "import pycvvdp; pycvvdp.cvvdp(display_name='standard_4k'); print('CVVDP ready')" 
+          CVVDP_PATH="$PWD/ci/cvvdp" ~/.local/cvvdp-venv/bin/python \
+            -c "import pycvvdp; pycvvdp.cvvdp(display_name='${{ inputs.cvvdp_display }}'); print('CVVDP ready')"
 
       - name: Build CT-JPEG workspace in release mode
         run: cargo build --release --workspace
@@ -67,19 +79,25 @@ jobs:
         run: bash scripts/prepare_corpus.sh
 
       - name: Run rigorous multi-speed benchmark
+        env:
+          CVVDP_PATH: "${{ github.workspace }}/ci/cvvdp"
         run: |
           PY_BIN="python3"
           EXTRA_ARGS=""
           if [ "${{ inputs.enable_cvvdp }}" = "true" ]; then
             PY_BIN="$HOME/.local/cvvdp-venv/bin/python"
           else
-            EXTRA_ARGS="--disable-cvvdp"
+            EXTRA_ARGS="$EXTRA_ARGS --disable-cvvdp"
+          fi
+          if [ "${{ inputs.include_reencode }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --include-reencode"
           fi
           "$PY_BIN" scripts/bench_rigorous.py \
             --bench-bin target/release/ct-jpeg-bench \
             --speeds "${{ inputs.speeds }}" \
             --max-per-domain "${{ inputs.max_per_domain }}" \
             --cvvdp-max-per-domain "${{ inputs.cvvdp_max_per_domain }}" \
+            --cvvdp-display "${{ inputs.cvvdp_display }}" \
             --require-djpeg \
             --out-dir bench_rigorous_out \
             $EXTRA_ARGS

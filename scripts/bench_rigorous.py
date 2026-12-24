@@ -2,8 +2,9 @@
 """
 CT-JPEG Rigorous Optional Metrology Harness:
 - Evaluates 3 CT-JPEG `--speed` tiers (`8`, `4`, `1` by default) + libjpeg-turbo, MozJPEG, Jpegli
-- Captures exact output bytes, bpp, wall-clock ms, CPU (user+sys) ms, and peak RSS KB via os.wait4
-- Evaluates Butteraugli, SSIMULACRA2, CIEDE2000, CAMBI (vmaf + proxy), and CVVDP (JOD via pycvvdp)
+- Measures true child process peak RSS KB, wall ms, and CPU (user+sys) ms via `/usr/bin/time`
+- Supports strict CVVDP (`ct_strict_sdr` via `CVVDP_PATH=ci/cvvdp`, fallback `standard_fhd`)
+- Optionally re-compresses Domain 5 lossy JPEGs and checks for generational anomalies
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,9 +23,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# Reuse verified PCHIP BD-rate, VMAF CAMBI, and reference preparation helpers
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench_baselines as base  # noqa: E402
+
+
+TIME_BIN = shutil.which("/usr/bin/time") or shutil.which("time")
+TIME_MARKER = "__CT_TIME__:"
 
 
 @dataclass
@@ -42,30 +47,45 @@ class RunTelemetry:
 
 
 def run_timed_subprocess(cmd: list[str]) -> RunTelemetry:
+    if TIME_BIN and Path(TIME_BIN).is_file():
+        wrapped = [TIME_BIN, "-f", f"{TIME_MARKER}%M %e %U %S", *cmd]
+        t0 = time.perf_counter_ns()
+        proc = subprocess.run(wrapped, capture_output=True, text=True, check=False)
+        wall_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stderr.strip()}"
+            )
+        match = re.search(rf"{re.escape(TIME_MARKER)}(\d+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)", proc.stderr)
+        if match:
+            rss_kb = int(match.group(1))
+            elapsed_ms = float(match.group(2)) * 1000.0
+            cpu_ms = (float(match.group(3)) + float(match.group(4))) * 1000.0
+            return RunTelemetry(
+                wall_ms=elapsed_ms if elapsed_ms > 0.0 else wall_ms,
+                cpu_ms=cpu_ms,
+                max_rss_kb=rss_kb,
+            )
+
     t0 = time.perf_counter_ns()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     _, status, rusage = os.wait4(proc.pid, 0)
     wall_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
-    stdout_bytes = proc.stdout.read() if proc.stdout else b""
-    stderr_bytes = proc.stderr.read() if proc.stderr else b""
     if proc.stdout:
+        proc.stdout.read()
         proc.stdout.close()
+    err_b = proc.stderr.read() if proc.stderr else b""
     if proc.stderr:
         proc.stderr.close()
     exit_code = os.waitstatus_to_exitcode(status)
     proc.returncode = exit_code
     if exit_code != 0:
-        err = stderr_bytes.decode("utf-8", errors="replace").strip()
-        out = stdout_bytes.decode("utf-8", errors="replace").strip()
         raise RuntimeError(
-            f"Command failed ({exit_code}): {' '.join(cmd)}\n{err or out}"
+            f"Command failed ({exit_code}): {' '.join(cmd)}\n"
+            f"{err_b.decode('utf-8', errors='replace').strip()}"
         )
     cpu_ms = (rusage.ru_utime + rusage.ru_stime) * 1000.0
-    return RunTelemetry(
-        wall_ms=wall_ms,
-        cpu_ms=cpu_ms,
-        max_rss_kb=int(rusage.ru_maxrss),
-    )
+    return RunTelemetry(wall_ms=wall_ms, cpu_ms=cpu_ms, max_rss_kb=int(rusage.ru_maxrss))
 
 
 def resolve_rigorous_encoders(speeds: list[int]) -> list[RigorousEncoder]:
@@ -101,13 +121,24 @@ def resolve_rigorous_encoders(speeds: list[int]) -> list[RigorousEncoder]:
 
 
 class CvvdpEvaluator:
-    def __init__(self, display_name: str = "standard_4k") -> None:
+    def __init__(self, display_name: str = "ct_strict_sdr") -> None:
         import numpy as np  # type: ignore[import-not-found]
         import pycvvdp  # type: ignore[import-not-found]
 
         self._np = np
         self._pycvvdp = pycvvdp
-        self._metric = pycvvdp.cvvdp(display_name=display_name)
+        self.display_name = display_name
+        try:
+            self._metric = pycvvdp.cvvdp(display_name=display_name)
+        except Exception as exc:
+            if display_name == "standard_fhd":
+                raise
+            print(
+                f"[warn] CVVDP display `{display_name}` failed ({exc}); falling back to `standard_fhd`",
+                file=sys.stderr,
+            )
+            self.display_name = "standard_fhd"
+            self._metric = pycvvdp.cvvdp(display_name="standard_fhd")
 
     def _ensure_hwc_rgb(self, arr: Any) -> Any:
         if arr.ndim == 2:
@@ -176,20 +207,11 @@ def main() -> int:
     parser.add_argument("--bench-bin", default="target/release/ct-jpeg-bench")
     parser.add_argument("--qualities", default="65,75,85,92")
     parser.add_argument("--speeds", default="8,4,1")
-    parser.add_argument(
-        "--max-per-domain",
-        type=int,
-        default=0,
-        help="0 = evaluate ALL valid images per domain",
-    )
-    parser.add_argument(
-        "--cvvdp-max-per-domain",
-        type=int,
-        default=4,
-        help="Max images per domain evaluated with CVVDP (0 = all)",
-    )
-    parser.add_argument("--cvvdp-display", default="standard_4k")
+    parser.add_argument("--max-per-domain", type=int, default=0)
+    parser.add_argument("--cvvdp-max-per-domain", type=int, default=4)
+    parser.add_argument("--cvvdp-display", default="ct_strict_sdr")
     parser.add_argument("--disable-cvvdp", action="store_true")
+    parser.add_argument("--include-reencode", action="store_true")
     parser.add_argument("--require-djpeg", action="store_true")
     parser.add_argument("--out-dir", default="bench_rigorous_out")
     args = parser.parse_args()
@@ -209,13 +231,14 @@ def main() -> int:
     if not args.disable_cvvdp:
         try:
             cvvdp_eval = CvvdpEvaluator(display_name=args.cvvdp_display)
-            print(f"[info] CVVDP initialized (display={args.cvvdp_display})", flush=True)
+            print(f"[info] CVVDP initialized (display={cvvdp_eval.display_name})", flush=True)
         except Exception as exc:
             print(f"[warn] pycvvdp unavailable ({exc}); skipping CVVDP JOD.", file=sys.stderr)
 
     manifest = tomllib.loads(Path(args.manifest).read_text(encoding="utf-8"))
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    active_display = cvvdp_eval.display_name if cvvdp_eval is not None else args.cvvdp_display
 
     results: dict[str, Any] = {
         "manifest_version": manifest["corpus"]["version"],
@@ -223,6 +246,9 @@ def main() -> int:
         "speeds": speeds,
         "encoders": [e.name for e in encoders],
         "cvvdp_enabled": cvvdp_eval is not None,
+        "cvvdp_display": active_display,
+        "time_tool": TIME_BIN or "os.wait4",
+        "include_reencode": args.include_reencode,
         "vmaf_cambi_enabled": bool(vmaf_bin),
         "domains": {},
     }
@@ -233,7 +259,9 @@ def main() -> int:
         f"- Qualities: `{qualities}`",
         f"- CT-JPEG speeds tested: `{speeds}`",
         f"- Encoders: `{[e.name for e in encoders]}`",
-        f"- CVVDP (`{args.cvvdp_display}`) active: `{cvvdp_eval is not None}`",
+        f"- CVVDP (`{active_display}`) active: `{cvvdp_eval is not None}`",
+        f"- Resource timer: `{TIME_BIN or 'os.wait4'}`",
+        f"- Domain 5 re-compression enabled: `{args.include_reencode}`",
         "",
     ]
 
@@ -247,7 +275,7 @@ def main() -> int:
             if not images:
                 continue
 
-            if role == "reencode_only":
+            if role == "reencode_only" and not args.include_reencode:
                 checked = 0
                 for img in images:
                     if args.max_per_domain > 0 and checked >= args.max_per_domain:
@@ -267,6 +295,7 @@ def main() -> int:
                 continue
 
             dom_data: dict[str, list[dict[str, Any]]] = {e.name: [] for e in encoders}
+            anomalies: list[str] = []
             processed = 0
 
             for img in images:
@@ -278,6 +307,7 @@ def main() -> int:
                     continue
                 ref_img, w, h = prep
                 pixels = w * h
+                orig_bytes = img.stat().st_size
                 processed += 1
                 run_cvvdp_here = cvvdp_eval is not None and (
                     args.cvvdp_max_per_domain == 0 or processed <= args.cvvdp_max_per_domain
@@ -319,6 +349,11 @@ def main() -> int:
                         )
                         size_bytes = out_jpg.stat().st_size
                         bpp = (size_bytes * 8.0) / pixels
+                        size_ratio = size_bytes / max(orig_bytes, 1)
+                        if role == "reencode_only" and (scores["butteraugli"] > 5.5 or size_ratio > 2.5):
+                            anomalies.append(
+                                f"{img.name} {enc.name} Q{q}: butteraugli={scores['butteraugli']:.3f}, ratio={size_ratio:.2f}x"
+                            )
 
                         dom_data[enc.name].append(
                             {
@@ -327,6 +362,8 @@ def main() -> int:
                                 "height": h,
                                 "quality": q,
                                 "bytes": size_bytes,
+                                "orig_bytes": orig_bytes,
+                                "size_ratio": size_ratio,
                                 "bpp": bpp,
                                 "wall_ms": tel.wall_ms,
                                 "cpu_ms": tel.cpu_ms,
@@ -356,6 +393,7 @@ def main() -> int:
                         {
                             "quality": q,
                             "mean_bytes": sum(r["bytes"] for r in qr) / n,
+                            "mean_size_ratio": sum(r["size_ratio"] for r in qr) / n,
                             "mean_bpp": sum(r["bpp"] for r in qr) / n,
                             "mean_wall_ms": sum(r["wall_ms"] for r in qr) / n,
                             "mean_cpu_ms": sum(r["cpu_ms"] for r in qr) / n,
@@ -404,12 +442,15 @@ def main() -> int:
             results["domains"][dom_id] = {
                 "role": role,
                 "images_tested": processed,
+                "anomalies": anomalies,
                 "curves": curves,
                 "bd_rate": bd_summary,
                 "raw_samples": dom_data,
             }
 
             md_lines.append(f"## `{dom_id}` ({processed} image(s))")
+            if role == "reencode_only":
+                md_lines.append(f"- Generational anomalies detected: `{len(anomalies)}`")
             md_lines.append(
                 "| Encoder | Q | Bytes | BPP | Wall (ms) | CPU (ms) | RSS (KB) | Butteraugli | SSIMULACRA2 | CIEDE2000 | CVVDP (JOD) | CAMBI |"
             )

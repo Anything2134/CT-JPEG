@@ -298,6 +298,12 @@ def main() -> int:
     parser.add_argument("--out-dir", default="bench_out")
     parser.add_argument("--require-djpeg", action="store_true")
     parser.add_argument("--strict-tools", action="store_true")
+    parser.add_argument(
+        "--reencode-limit",
+        type=int,
+        default=2,
+        help="Number of Domain 5 JPEGs to actually re-compress and check for anomalies (0 = verify only)",
+    )
     args = parser.parse_args()
 
     bench_bin = shutil.which(args.bench_bin) or args.bench_bin
@@ -347,10 +353,14 @@ def main() -> int:
                 continue
 
             if role == "reencode_only":
-                # Domain 5 sanity check: verify decoder conformance of pre-compressed sources
                 checked = 0
+                reencoded_rows: list[dict[str, Any]] = []
+                anomalies: list[str] = []
+                limit = args.reencode_limit
                 for img in images:
-                    if args.max_per_domain > 0 and checked >= args.max_per_domain:
+                    if limit > 0 and checked >= limit:
+                        break
+                    if limit == 0 and args.max_per_domain > 0 and checked >= args.max_per_domain:
                         break
                     ppm = tmp_dir / "d5.ppm"
                     proc = run_cmd([bench_bin, "export-ppm", str(img), str(ppm)], check=False)
@@ -364,8 +374,65 @@ def main() -> int:
                         verify_cmd.append("--require-djpeg")
                     run_cmd(verify_cmd)
                     checked += 1
-                results["domains"][dom_id] = {"role": role, "verified_inputs": checked}
-                md_lines.append(f"## `{dom_id}` (Domain 5 Re-encode Guard)\n- Verified `{checked}` input JPEGs.\n")
+                    if limit == 0:
+                        continue
+                    orig_bytes = img.stat().st_size
+                    print(f"[reencode] {dom_id} #{checked}: {img.name} ({w}x{h}, orig={orig_bytes} B)", flush=True)
+                    for tool in tools:
+                        if tool.kind == "ct-jpeg" and not ct_implemented:
+                            continue
+                        for q in [75, 85]:
+                            out_jpg = tmp_dir / f"re_{tool.kind}_q{q}.jpg"
+                            ok = encode_image(tool, img, ppm, out_jpg, q)
+                            if not ok:
+                                ct_implemented = False
+                                break
+                            vcmd = [bench_bin, "verify", str(out_jpg), "--width", str(w), "--height", str(h)]
+                            if args.require_djpeg:
+                                vcmd.append("--require-djpeg")
+                            run_cmd(vcmd)
+                            cmp_out = run_cmd([bench_bin, "compare", str(img), str(out_jpg)]).stdout
+                            scores = json.loads(cmp_out)
+                            out_bytes = out_jpg.stat().st_size
+                            ratio = out_bytes / max(orig_bytes, 1)
+                            flagged = scores["butteraugli"] > 5.5 or ratio > 2.5
+                            if flagged:
+                                anomalies.append(
+                                    f"{img.name} {tool.name} Q{q}: butteraugli={scores['butteraugli']:.3f}, ratio={ratio:.2f}x"
+                                )
+                            reencoded_rows.append(
+                                {
+                                    "image": img.name,
+                                    "encoder": tool.name,
+                                    "quality": q,
+                                    "orig_bytes": orig_bytes,
+                                    "out_bytes": out_bytes,
+                                    "size_ratio": ratio,
+                                    "butteraugli": scores["butteraugli"],
+                                    "ssimulacra2": scores["ssimulacra2"],
+                                    "mean_ciede2000": scores["mean_ciede2000"],
+                                    "anomaly": flagged,
+                                }
+                            )
+                results["domains"][dom_id] = {
+                    "role": role,
+                    "verified_inputs": checked,
+                    "reencoded_samples": reencoded_rows,
+                    "anomalies": anomalies,
+                }
+                md_lines.append(f"## `{dom_id}` (Domain 5 Re-encode Guard)")
+                md_lines.append(f"- Verified & re-compressed `{checked}` JPEG input(s) (anomalies: `{len(anomalies)}`).")
+                if reencoded_rows:
+                    md_lines.append("| Image | Encoder | Q | Orig B | Out B | Ratio | Butteraugli | SSIMULACRA2 | CIEDE2000 | Flag |")
+                    md_lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+                    for r in reencoded_rows:
+                        flag_s = "ANOMALY" if r["anomaly"] else "OK"
+                        md_lines.append(
+                            f"| `{r['image']}` | `{r['encoder']}` | {r['quality']} | {r['orig_bytes']} | "
+                            f"{r['out_bytes']} | {r['size_ratio']:.2f}x | {r['butteraugli']:.3f} | "
+                            f"{r['ssimulacra2']:.2f} | {r['mean_ciede2000']:.3f} | {flag_s} |"
+                        )
+                md_lines.append("")
                 continue
 
             dom_data: dict[str, list[dict[str, Any]]] = {t.name: [] for t in tools}

@@ -402,7 +402,11 @@ pub fn encode_baseline_sof0_with_ids(
     let sos_comps: Vec<(u8, u8, u8)> = if is_gray {
         vec![(comp_ids[0], 0, 0)]
     } else {
-        vec![(comp_ids[0], 0, 0), (comp_ids[1], 1, 1), (comp_ids[2], 1, 1)]
+        vec![
+            (comp_ids[0], 0, 0),
+            (comp_ids[1], 1, 1),
+            (comp_ids[2], 1, 1),
+        ]
     };
     write_sos(out, &sos_comps, 0, 63, 0, 0);
     run_baseline_pass(
