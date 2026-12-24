@@ -103,8 +103,9 @@ fn decode_to_srgb_png(input: &Path, output: &Path) -> Result<(), String> {
             let dst_prof = moxcms::ColorProfile::new_srgb();
             let xform = src_prof
                 .create_transform_8bit(
+                    moxcms::Layout::Rgb,
                     &dst_prof,
-                    moxcms::Layout::Rgb8,
+                    moxcms::Layout::Rgb,
                     moxcms::TransformOptions::default(),
                 )
                 .map_err(|e| format!("ICC transform error: {e:?}"))?;
@@ -664,8 +665,9 @@ mod tests {
         let srgb_prof = moxcms::ColorProfile::new_srgb();
         let xform = xyb_prof
             .create_transform_8bit(
+                moxcms::Layout::Rgb,
                 &srgb_prof,
-                moxcms::Layout::Rgb8,
+                moxcms::Layout::Rgb,
                 moxcms::TransformOptions::default(),
             )
             .expect("create XYB -> sRGB transform");
