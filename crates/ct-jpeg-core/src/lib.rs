@@ -743,11 +743,7 @@ fn encode_planes_internal(
     }
 
     let comp_blocks: Vec<Vec<[i16; 64]>> = pass_results.into_iter().map(|r| r.blocks).collect();
-    let comp_ids = if is_xyb {
-        [b'R', b'G', b'B']
-    } else {
-        [1, 2, 3]
-    };
+    let comp_ids = if is_xyb { *b"RGB" } else { [1, 2, 3] };
 
     let mut jpeg = Vec::with_capacity((planes.width as usize * planes.height as usize) / 4 + 1024);
     if is_xyb {
