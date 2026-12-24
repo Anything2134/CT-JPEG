@@ -55,10 +55,10 @@ pub fn analyze_source_blockiness(
 
     let mean_seam = seam_sum / (seam_cnt.max(1) as f64);
     let mean_inner = inner_sum / (inner_cnt.max(1) as f64);
-    let ratio = if mean_inner > 0.25 {
-        (mean_seam / mean_inner) as f32
-    } else {
+    let ratio = if mean_seam < 0.6 {
         1.0
+    } else {
+        (mean_seam / mean_inner.max(0.25)) as f32
     };
 
     SourceAnalysis {
