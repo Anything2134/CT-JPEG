@@ -3,6 +3,7 @@
 
 pub mod deadzone;
 pub mod deringing;
+pub mod dqt_opt;
 pub mod trellis;
 
 /// Standard ITU-T T.81 Table A.1 natural-order index (`row * 8 + col`) for zigzag position `k`.
@@ -106,6 +107,41 @@ pub fn quantize_block_zigzag(dct: &[f32; 64], qtable_natural: &[u16; 64]) -> [i1
         *out = clamped;
     }
     zz
+}
+
+/// Specialized XYB channel quantization matrices (X=0, Y=1, B_opp=2).
+#[rustfmt::skip]
+const BASE_DQT_XYB_X: [f32; 64] = [
+     8.0,  9.5, 13.0, 20.0, 30.0, 42.0, 52.0, 60.0,
+     9.5, 11.0, 15.0, 24.0, 36.0, 48.0, 58.0, 64.0,
+    13.0, 15.0, 22.0, 32.0, 44.0, 56.0, 66.0, 72.0,
+    20.0, 24.0, 32.0, 44.0, 56.0, 68.0, 76.0, 80.0,
+    30.0, 36.0, 44.0, 56.0, 68.0, 78.0, 84.0, 88.0,
+    42.0, 48.0, 56.0, 68.0, 78.0, 86.0, 92.0, 96.0,
+    52.0, 58.0, 66.0, 76.0, 84.0, 92.0, 98.0, 102.0,
+    60.0, 64.0, 72.0, 80.0, 88.0, 96.0, 102.0, 106.0,
+];
+
+#[rustfmt::skip]
+const BASE_DQT_XYB_B: [f32; 64] = [
+    10.0, 13.0, 19.0, 30.0, 46.0, 62.0, 74.0, 82.0,
+    13.0, 16.0, 24.0, 38.0, 54.0, 68.0, 80.0, 88.0,
+    19.0, 24.0, 34.0, 50.0, 66.0, 78.0, 88.0, 94.0,
+    30.0, 38.0, 50.0, 66.0, 80.0, 90.0, 98.0, 102.0,
+    46.0, 54.0, 66.0, 80.0, 92.0, 100.0, 106.0, 110.0,
+    62.0, 68.0, 78.0, 90.0, 100.0, 108.0, 114.0, 118.0,
+    74.0, 80.0, 88.0, 98.0, 106.0, 114.0, 118.0, 122.0,
+    82.0, 88.0, 94.0, 102.0, 110.0, 118.0, 122.0, 126.0,
+];
+
+/// Builds specialized quantization tables `(X, Y, B)` for `--colorspace xyb`.
+#[must_use]
+pub fn build_xyb_quant_tables(distance: f32) -> QuantTables {
+    QuantTables {
+        y: scale_matrix(&BASE_DQT_XYB_X, distance),
+        cb: scale_matrix(&BASE_DQT_Y, distance),
+        cr: scale_matrix(&BASE_DQT_XYB_B, distance),
+    }
 }
 
 #[cfg(test)]

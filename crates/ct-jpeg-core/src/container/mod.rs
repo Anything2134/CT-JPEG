@@ -112,13 +112,23 @@ pub fn write_dqt(out: &mut Vec<u8>, table_id: u8, table_natural: &[u16; 64]) {
     }
 }
 
+/// Writes SOI (`0xFF 0xD8`) + APP14 Adobe transform=0 marker (signals RGB/XYB without YCbCr).
+pub fn write_soi_and_adobe_rgb(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    out.extend_from_slice(&[
+        0xFF, 0xEE, 0x00, 0x0E, b'A', b'd', b'o', b'b', b'e', 0x00, 0x64, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ]);
+}
+
 /// Writes SOF0 (`0xC0`, Baseline) or SOF2 (`0xC2`, Progressive) frame header.
-pub fn write_sof(
+pub fn write_sof_with_ids(
     out: &mut Vec<u8>,
     progressive: bool,
     width: u16,
     height: u16,
     subsampling: ResolvedSubsampling,
+    comp_ids: [u8; 3],
 ) {
     let marker = if progressive { 0xC2 } else { 0xC0 };
     let num_comp: u8 = if matches!(subsampling, ResolvedSubsampling::Gray) {
@@ -135,11 +145,22 @@ pub fn write_sof(
     out.push(num_comp);
 
     let (yh, yv) = subsampling.luma_factors();
-    out.extend_from_slice(&[1, (yh << 4) | yv, 0]);
+    out.extend_from_slice(&[comp_ids[0], (yh << 4) | yv, 0]);
     if num_comp == 3 {
-        out.extend_from_slice(&[2, 0x11, 1]);
-        out.extend_from_slice(&[3, 0x11, 2]);
+        out.extend_from_slice(&[comp_ids[1], 0x11, 1]);
+        out.extend_from_slice(&[comp_ids[2], 0x11, 2]);
     }
+}
+
+/// Writes SOF0 (`0xC0`, Baseline) or SOF2 (`0xC2`, Progressive) frame header with standard `[1, 2, 3]` IDs.
+pub fn write_sof(
+    out: &mut Vec<u8>,
+    progressive: bool,
+    width: u16,
+    height: u16,
+    subsampling: ResolvedSubsampling,
+) {
+    write_sof_with_ids(out, progressive, width, height, subsampling, [1, 2, 3]);
 }
 
 /// Writes a DHT marker (`table_class`: `0` = DC, `1` = AC; `table_id`: `0..=3`).

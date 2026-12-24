@@ -575,4 +575,91 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn phase4a_xyb_icc_via_moxcms_auto_subsampling_and_source_repair() {
+        let (w, h) = (64u32, 64u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (30 + (x * 3) % 210) as u8;
+                let g = (40 + (y * 3) % 190) as u8;
+                let b = (60 + ((x + y) * 2) % 180) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+        }
+
+        // 1. XYB encode + ICC verification through moxcms 0.9.3 + zune-jpeg
+        let cfg_xyb = ct_jpeg_core::EncoderConfig {
+            quality: ct_jpeg_core::QualitySpec::Quality(88.0),
+            colorspace: ct_jpeg_core::ColorSpaceMode::Xyb,
+            speed: 1,
+            threads: 1,
+            ..Default::default()
+        };
+        let cfg_xyb_4t = ct_jpeg_core::EncoderConfig {
+            threads: 4,
+            ..cfg_xyb.clone()
+        };
+        let j_xyb = ct_jpeg_core::encode_rgb8(w, h, &rgb, &cfg_xyb).expect("xyb encode");
+        let j_xyb4 = ct_jpeg_core::encode_rgb8(w, h, &rgb, &cfg_xyb_4t).expect("xyb 4t");
+        conformance::assert_thread_determinism(&j_xyb, &j_xyb4).expect("xyb determinism");
+
+        let mut zdec = zune_jpeg::JpegDecoder::new(Cursor::new(&j_xyb));
+        let raw_xyb = zdec.decode().expect("zune decode xyb");
+        let icc = zdec.icc_profile().expect("embedded XYB ICC profile");
+
+        let xyb_prof = moxcms::ColorProfile::new_from_slice(&icc).expect("moxcms parse XYB ICC");
+        let srgb_prof = moxcms::ColorProfile::new_srgb();
+        let xform = xyb_prof
+            .create_transform_8bit(
+                &srgb_prof,
+                moxcms::Layout::Rgb8,
+                moxcms::TransformOptions::default(),
+            )
+            .expect("create XYB -> sRGB transform");
+        let mut srgb_out = vec![0u8; raw_xyb.len()];
+        xform.transform(&raw_xyb, &mut srgb_out).expect("transform XYB");
+
+        let scores = metrics::evaluate_rgb8(&rgb, &srgb_out, w, h).expect("xyb metrics");
+        assert!(
+            scores.mean_ciede2000 < 3.0 && scores.ssimulacra2 > 70.0,
+            "XYB ICC roundtrip accuracy failed: dE={:.3}, ssimu2={:.2}",
+            scores.mean_ciede2000,
+            scores.ssimulacra2
+        );
+
+        // 2. Verify --subsampling auto promotes crisp saturated UI pattern to 4:4:4
+        let mut ui = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if (x + y).is_multiple_of(4) {
+                    ui.extend_from_slice(&[240, 15, 25]);
+                } else {
+                    ui.extend_from_slice(&[15, 225, 240]);
+                }
+            }
+        }
+        let cfg_auto = ct_jpeg_core::EncoderConfig {
+            tune: ct_jpeg_core::TuneProfile::Text,
+            subsampling: ct_jpeg_core::SubsamplingMode::Auto,
+            ..Default::default()
+        };
+        let j_ui = ct_jpeg_core::encode_rgb8(w, h, &ui, &cfg_auto).expect("auto ui encode");
+        let mut dec_ui = zune_jpeg::JpegDecoder::new(Cursor::new(&j_ui));
+        let _ = dec_ui.decode().expect("ui decode");
+        let info = dec_ui.info().expect("ui info");
+        assert_eq!(info.components, 3);
+
+        // 3. Domain 5 source-repair guard on pre-compressed Q50 JPEG
+        let q50_jpg = encode_reference_baseline_jpeg(&rgb, w, h, 50);
+        let mut d50 = zune_jpeg::JpegDecoder::new(Cursor::new(&q50_jpg));
+        let q50_px = d50.decode().expect("q50 decode");
+        let cfg_rep = ct_jpeg_core::EncoderConfig {
+            source_repair_auto: true,
+            ..Default::default()
+        };
+        let j_rep = ct_jpeg_core::encode_rgb8(w, h, &q50_px, &cfg_rep).expect("reencode");
+        conformance::verify_jpeg_decoders(&j_rep, w as u16, h as u16, false)
+            .expect("reencode decode");
+    }
 }

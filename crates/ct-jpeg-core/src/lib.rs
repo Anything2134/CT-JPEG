@@ -16,24 +16,31 @@ pub mod psycho;
 pub mod quantize;
 pub mod transform;
 
+use analyze::source_jpeg::repair_source_if_needed;
 use analyze::{BlockAnalysis, analyze_plane_blocks, chroma_block_analysis};
+use color::auto_subsampling::detect_auto_subsampling;
+use color::xyb::{srgb_to_xyb_planes, xyb_icc_profile};
 use color::{
     ImagePlanesF32, PlaneF32, ResolvedSubsampling, gray_f32_to_planes, planar_srgb_to_ycbcr_planes,
-    resolve_subsampling, unpack_rgb_f32_to_planar, unpack_rgb8_to_planar, unpack_rgb16_to_planar,
+    unpack_rgb_f32_to_planar, unpack_rgb8_to_planar, unpack_rgb16_to_planar,
 };
 pub use container::MetadataPayload;
-use container::{write_dqt, write_eoi, write_metadata, write_sof, write_soi_and_jfif};
-use entropy::scan_opt::encode_optimal_progressive_sof2;
-use entropy::{build_empirical_tables, encode_baseline_sof0};
+use container::{
+    write_dqt, write_eoi, write_metadata, write_sof_with_ids, write_soi_and_adobe_rgb,
+    write_soi_and_jfif,
+};
+use entropy::scan_opt::encode_optimal_progressive_sof2_with_ids;
+use entropy::{build_empirical_tables, encode_baseline_sof0_with_ids};
 use prof::{Profiler, Stage, StageReport};
 use psycho::{apply_sub_lsb_gradient_dither, gradient_dither_amplitude};
-use quantize::build_quant_tables;
 use quantize::deadzone::{compute_deadzone_bias, quantize_block_deadzone};
 use quantize::deringing::apply_overshoot_deringing;
+use quantize::dqt_opt::refine_dqt_coordinate_descent;
 use quantize::trellis::{
     TrellisPlaneConfig, TrellisRateModel, compute_lambda_base, trellis_optimize_dc_sequence,
     trellis_quantize_ac_block,
 };
+use quantize::{build_quant_tables, build_xyb_quant_tables};
 use rayon::prelude::*;
 use thiserror::Error;
 use transform::fdct_8x8;
@@ -581,76 +588,95 @@ fn encode_planes_internal(
     meta: &MetadataPayload,
     mut profiler: Profiler,
 ) -> Result<EncodeOutput, EncodeError> {
-    let y_stride_blocks = planes.planes[0].padded_width / 8;
+    let is_xyb = matches!(config.colorspace, ColorSpaceMode::Xyb) && planes.planes.len() == 3;
+    let luma_plane_idx = if is_xyb { 1usize } else { 0usize };
+    let y_stride_blocks = planes.planes[luma_plane_idx].padded_width / 8;
     let y_analysis = profiler.measure(Stage::Analyze, || {
         run_in_pool(config.threads, || {
-            analyze_plane_blocks(&planes.planes[0], config)
+            analyze_plane_blocks(&planes.planes[luma_plane_idx], config)
         })
     })?;
 
-    let qtables = build_quant_tables(effective_distance);
+    let mut qtables = if is_xyb {
+        build_xyb_quant_tables(effective_distance)
+    } else {
+        build_quant_tables(effective_distance)
+    };
     let dither_amp = gradient_dither_amplitude(effective_distance, config.tune);
     let use_trellis = config.speed <= 6;
+    let use_dqt_opt = config.speed <= 2;
     let use_pass2_feedback = config.speed <= 2;
 
     let y_rate_p1 = TrellisRateModel::standard_annex_k(false);
     let c_rate_p1 = TrellisRateModel::standard_annex_k(true);
-    let y_lambda = compute_lambda_base(&qtables.y, false, config.tune);
-    let c_lambda = compute_lambda_base(&qtables.cb, true, config.tune);
+    let y_base_qt = if is_xyb { &qtables.cb } else { &qtables.y };
+    let c_base_qt = if is_xyb { &qtables.y } else { &qtables.cb };
+    let mut y_lambda = compute_lambda_base(y_base_qt, false, config.tune);
+    let mut c_lambda = compute_lambda_base(c_base_qt, true, config.tune);
+
+    let comp_is_chroma = if is_xyb {
+        [true, false, true]
+    } else {
+        [false, true, true]
+    };
 
     let mut pass_results = profiler.measure(Stage::Fdct, || {
         run_in_pool(config.threads, || {
-            let y_params = PlaneWorkParams {
-                comp_id: 0,
-                is_chroma: false,
-                qtable: &qtables.y,
-                y_analysis: &y_analysis,
-                y_stride_blocks,
-                subsampling: planes.subsampling,
-                dither_amp,
-                deringing_strength: config.deringing_strength,
-                tune: config.tune,
-                ac_bias: config.ac_bias,
-                use_trellis,
-                cache_dct: use_trellis && use_pass2_feedback,
-            };
-            let y_res =
-                transform_and_quantize_plane(&planes.planes[0], &y_params, &y_rate_p1, y_lambda);
-            if matches!(planes.subsampling, ResolvedSubsampling::Gray) {
-                vec![y_res]
-            } else {
-                let cb_params = PlaneWorkParams {
-                    comp_id: 1,
-                    is_chroma: true,
-                    qtable: &qtables.cb,
-                    deringing_strength: 0.0,
-                    ..y_params
+            let q_arr = [&qtables.y, &qtables.cb, &qtables.cr];
+            let mut res = Vec::with_capacity(planes.planes.len());
+            for (cid, plane) in planes.planes.iter().enumerate() {
+                let is_c = comp_is_chroma[cid];
+                let params = PlaneWorkParams {
+                    comp_id: cid as u8,
+                    is_chroma: is_c,
+                    qtable: q_arr[cid],
+                    y_analysis: &y_analysis,
+                    y_stride_blocks,
+                    subsampling: planes.subsampling,
+                    dither_amp,
+                    deringing_strength: if is_c { 0.0 } else { config.deringing_strength },
+                    tune: config.tune,
+                    ac_bias: config.ac_bias,
+                    use_trellis,
+                    cache_dct: use_trellis && (use_pass2_feedback || use_dqt_opt),
                 };
-                let cr_params = PlaneWorkParams {
-                    comp_id: 2,
-                    qtable: &qtables.cr,
-                    ..cb_params
-                };
-                let cb_res = transform_and_quantize_plane(
-                    &planes.planes[1],
-                    &cb_params,
-                    &c_rate_p1,
-                    c_lambda,
-                );
-                let cr_res = transform_and_quantize_plane(
-                    &planes.planes[2],
-                    &cr_params,
-                    &c_rate_p1,
-                    c_lambda,
-                );
-                vec![y_res, cb_res, cr_res]
+                let rm = if is_c { &c_rate_p1 } else { &y_rate_p1 };
+                let lam = if is_c { c_lambda } else { y_lambda };
+                res.push(transform_and_quantize_plane(plane, &params, rm, lam));
             }
+            res
         })
     })?;
 
+    // Per-image 15%-stratified coordinate-descent DQT refinement (--speed 0..2)
+    if use_dqt_opt {
+        if let Some(luma_dcts) = pass_results[luma_plane_idx].dcts.as_deref() {
+            if is_xyb {
+                qtables.cb = refine_dqt_coordinate_descent(&qtables.cb, luma_dcts, y_lambda, false);
+            } else {
+                qtables.y = refine_dqt_coordinate_descent(&qtables.y, luma_dcts, y_lambda, false);
+            }
+        }
+        if pass_results.len() == 3 {
+            for (cid, is_c) in comp_is_chroma.iter().enumerate() {
+                if *is_c && let Some(c_dcts) = pass_results[cid].dcts.as_deref() {
+                    let slot = match cid {
+                        0 => &mut qtables.y,
+                        1 => &mut qtables.cb,
+                        _ => &mut qtables.cr,
+                    };
+                    *slot = refine_dqt_coordinate_descent(slot, c_dcts, c_lambda, true);
+                }
+            }
+        }
+        let y_ref_qt = if is_xyb { &qtables.cb } else { &qtables.y };
+        let c_ref_qt = if is_xyb { &qtables.y } else { &qtables.cb };
+        y_lambda = compute_lambda_base(y_ref_qt, false, config.tune);
+        c_lambda = compute_lambda_base(c_ref_qt, true, config.tune);
+    }
+
     if use_trellis {
         profiler.measure(Stage::Trellis, || -> Result<(), EncodeError> {
-            // Optional Pass-2 empirical Huffman rate feedback (--speed 0..2)
             let (y_rate_final, c_rate_final) = if use_pass2_feedback {
                 let pass1_blocks: Vec<Vec<[i16; 64]>> =
                     pass_results.iter().map(|r| r.blocks.clone()).collect();
@@ -659,42 +685,24 @@ fn encode_planes_internal(
                 let cr = TrellisRateModel::from_huffman_tables(&dc_tbls[1], &ac_tbls[1]);
 
                 run_in_pool(config.threads, || {
-                    let y_cfg = TrellisPlaneConfig {
-                        is_chroma: false,
-                        qtable_natural: &qtables.y,
-                        rate_model: &yr,
-                        lambda_base: y_lambda,
-                        ac_bias: config.ac_bias,
-                        tune: config.tune,
-                    };
-                    let pr0 = &mut pass_results[0];
-                    if let Some(y_dcts) = pr0.dcts.as_deref() {
-                        requantize_ac_with_empirical_rates(
-                            y_dcts,
-                            &pr0.analyses,
-                            &y_cfg,
-                            &mut pr0.blocks,
-                        );
-                    }
-                    if pass_results.len() == 3 {
-                        for (comp, qtable) in [(1usize, &qtables.cb), (2usize, &qtables.cr)] {
-                            let c_cfg = TrellisPlaneConfig {
-                                is_chroma: true,
-                                qtable_natural: qtable,
-                                rate_model: &cr,
-                                lambda_base: c_lambda,
-                                ac_bias: config.ac_bias,
-                                tune: config.tune,
-                            };
-                            let pr_c = &mut pass_results[comp];
-                            if let Some(c_dcts) = pr_c.dcts.as_deref() {
-                                requantize_ac_with_empirical_rates(
-                                    c_dcts,
-                                    &pr_c.analyses,
-                                    &c_cfg,
-                                    &mut pr_c.blocks,
-                                );
-                            }
+                    let q_arr = [&qtables.y, &qtables.cb, &qtables.cr];
+                    for (cid, pr) in pass_results.iter_mut().enumerate() {
+                        let is_c = comp_is_chroma[cid];
+                        let cfg_t = TrellisPlaneConfig {
+                            is_chroma: is_c,
+                            qtable_natural: q_arr[cid],
+                            rate_model: if is_c { &cr } else { &yr },
+                            lambda_base: if is_c { c_lambda } else { y_lambda },
+                            ac_bias: config.ac_bias,
+                            tune: config.tune,
+                        };
+                        if let Some(dcts) = pr.dcts.as_deref() {
+                            requantize_ac_with_empirical_rates(
+                                dcts,
+                                &pr.analyses,
+                                &cfg_t,
+                                &mut pr.blocks,
+                            );
                         }
                     }
                 })?;
@@ -703,65 +711,84 @@ fn encode_planes_internal(
                 (y_rate_p1.clone(), c_rate_p1.clone())
             };
 
-            // 1D DPCM DC Trellis in exact interleaved MCU scan order
             let y_order = build_luma_mcu_scan_order(&planes);
-            let (y_res, rest) = pass_results.split_at_mut(1);
-            optimize_dc_for_component(
-                &planes.planes[0],
-                qtables.y[0],
-                y_lambda * 0.12,
-                &y_rate_final,
-                &mut y_res[0],
-                &y_order,
-            );
-            if rest.len() == 2 {
-                let c_order: Vec<usize> = (0..rest[0].blocks.len()).collect();
-                optimize_dc_for_component(
-                    &planes.planes[1],
-                    qtables.cb[0],
-                    c_lambda * 0.12,
-                    &c_rate_final,
-                    &mut rest[0],
-                    &c_order,
-                );
-                let c2_order: Vec<usize> = (0..rest[1].blocks.len()).collect();
-                optimize_dc_for_component(
-                    &planes.planes[2],
-                    qtables.cr[0],
-                    c_lambda * 0.12,
-                    &c_rate_final,
-                    &mut rest[1],
-                    &c2_order,
-                );
+            let q_dc_arr = [qtables.y[0], qtables.cb[0], qtables.cr[0]];
+            for (cid, pr) in pass_results.iter_mut().enumerate() {
+                let is_c = comp_is_chroma[cid];
+                let lam_dc = (if is_c { c_lambda } else { y_lambda }) * 0.12;
+                let rm = if is_c { &c_rate_final } else { &y_rate_final };
+                if cid == 0 {
+                    optimize_dc_for_component(
+                        &planes.planes[0],
+                        q_dc_arr[0],
+                        lam_dc,
+                        rm,
+                        pr,
+                        &y_order,
+                    );
+                } else {
+                    let order: Vec<usize> = (0..pr.blocks.len()).collect();
+                    optimize_dc_for_component(
+                        &planes.planes[cid],
+                        q_dc_arr[cid],
+                        lam_dc,
+                        rm,
+                        pr,
+                        &order,
+                    );
+                }
             }
             Ok(())
         })?;
     }
 
     let comp_blocks: Vec<Vec<[i16; 64]>> = pass_results.into_iter().map(|r| r.blocks).collect();
+    let comp_ids = if is_xyb {
+        [b'R', b'G', b'B']
+    } else {
+        [1, 2, 3]
+    };
 
     let mut jpeg = Vec::with_capacity((planes.width as usize * planes.height as usize) / 4 + 1024);
-    write_soi_and_jfif(&mut jpeg);
-    write_metadata(&mut jpeg, config.metadata, meta);
+    if is_xyb {
+        write_soi_and_adobe_rgb(&mut jpeg);
+        let xyb_meta = MetadataPayload {
+            icc_profile: Some(xyb_icc_profile().to_vec()),
+            exif: meta.exif.clone(),
+            xmp: meta.xmp.clone(),
+        };
+        write_metadata(&mut jpeg, config.metadata, &xyb_meta);
+    } else {
+        write_soi_and_jfif(&mut jpeg);
+        write_metadata(&mut jpeg, config.metadata, meta);
+    }
+
     write_dqt(&mut jpeg, 0, &qtables.y);
     if !matches!(planes.subsampling, ResolvedSubsampling::Gray) {
         write_dqt(&mut jpeg, 1, &qtables.cb);
         write_dqt(&mut jpeg, 2, &qtables.cr);
     }
-    write_sof(
+    write_sof_with_ids(
         &mut jpeg,
         config.progressive,
         planes.width as u16,
         planes.height as u16,
         planes.subsampling,
+        comp_ids,
     );
     if config.progressive {
         profiler.measure(Stage::ScanOpt, || {
-            encode_optimal_progressive_sof2(&mut jpeg, &planes, &comp_blocks, config.speed);
+            encode_optimal_progressive_sof2_with_ids(
+                &mut jpeg,
+                &planes,
+                &comp_blocks,
+                config.speed,
+                comp_ids,
+            );
         });
     } else {
         profiler.measure(Stage::Bitpack, || {
-            encode_baseline_sof0(&mut jpeg, &planes, &comp_blocks);
+            encode_baseline_sof0_with_ids(&mut jpeg, &planes, &comp_blocks, comp_ids);
         });
     }
     write_eoi(&mut jpeg);
@@ -770,6 +797,51 @@ fn encode_planes_internal(
         jpeg,
         profile_report: profiler.report(),
     })
+}
+
+fn encode_planar_rgb(
+    width: u32,
+    height: u32,
+    rgb: (Vec<f32>, Vec<f32>, Vec<f32>),
+    effective_distance: f32,
+    config: &EncoderConfig,
+    meta: &MetadataPayload,
+    mut profiler: Profiler,
+) -> Result<EncodeOutput, EncodeError> {
+    let (mut r, mut g, mut b) = rgb;
+    if config.source_repair_auto {
+        profiler.measure(Stage::Analyze, || {
+            let _ = repair_source_if_needed(
+                width as usize,
+                height as usize,
+                &mut r,
+                &mut g,
+                &mut b,
+            );
+        });
+    }
+
+    let planes = if matches!(config.colorspace, ColorSpaceMode::Xyb) {
+        profiler.measure(Stage::Color, || srgb_to_xyb_planes(width, height, (&r, &g, &b)))
+    } else {
+        let sub = detect_auto_subsampling(
+            config.subsampling,
+            config.tune,
+            width as usize,
+            height as usize,
+            (&r, &g, &b),
+        );
+        planar_srgb_to_ycbcr_planes(
+            width,
+            height,
+            (&r, &g, &b),
+            sub,
+            config.sharp_yuv,
+            &mut profiler,
+        )
+    };
+
+    encode_planes_internal(planes, effective_distance, config, meta, profiler)
 }
 
 /// Encodes packed 8-bit sRGB pixels with metadata passthrough and stage profile.
@@ -783,16 +855,15 @@ pub fn encode_rgb8_with_options(
     let plan = plan_pipeline(width, height, PixelFormat::Rgb8, rgb8.len(), config)?;
     let mut profiler = Profiler::new(config.profile);
     let (r, g, b) = profiler.measure(Stage::Color, || unpack_rgb8_to_planar(rgb8));
-    let sub = resolve_subsampling(config.subsampling);
-    let planes = planar_srgb_to_ycbcr_planes(
+    encode_planar_rgb(
         width,
         height,
-        (&r, &g, &b),
-        sub,
-        config.sharp_yuv,
-        &mut profiler,
-    );
-    encode_planes_internal(planes, plan.effective_distance, config, meta, profiler)
+        (r, g, b),
+        plan.effective_distance,
+        config,
+        meta,
+        profiler,
+    )
 }
 
 /// Encodes packed 16-bit sRGB pixels natively in f32 without u8 truncation (Invariant I).
@@ -812,16 +883,15 @@ pub fn encode_rgb16_with_options(
     )?;
     let mut profiler = Profiler::new(config.profile);
     let (r, g, b) = profiler.measure(Stage::Color, || unpack_rgb16_to_planar(rgb16));
-    let sub = resolve_subsampling(config.subsampling);
-    let planes = planar_srgb_to_ycbcr_planes(
+    encode_planar_rgb(
         width,
         height,
-        (&r, &g, &b),
-        sub,
-        config.sharp_yuv,
-        &mut profiler,
-    );
-    encode_planes_internal(planes, plan.effective_distance, config, meta, profiler)
+        (r, g, b),
+        plan.effective_distance,
+        config,
+        meta,
+        profiler,
+    )
 }
 
 /// Encodes packed `[0.0, 1.0]` f32 RGB pixels natively in f32 without u8 truncation (Invariant I).
@@ -841,16 +911,15 @@ pub fn encode_rgb_f32_with_options(
     )?;
     let mut profiler = Profiler::new(config.profile);
     let (r, g, b) = profiler.measure(Stage::Color, || unpack_rgb_f32_to_planar(rgb_f32));
-    let sub = resolve_subsampling(config.subsampling);
-    let planes = planar_srgb_to_ycbcr_planes(
+    encode_planar_rgb(
         width,
         height,
-        (&r, &g, &b),
-        sub,
-        config.sharp_yuv,
-        &mut profiler,
-    );
-    encode_planes_internal(planes, plan.effective_distance, config, meta, profiler)
+        (r, g, b),
+        plan.effective_distance,
+        config,
+        meta,
+        profiler,
+    )
 }
 
 /// Encodes 8-bit grayscale pixels as a 1-component JPEG (`SOF0` / `SOF2`).

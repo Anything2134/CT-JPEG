@@ -1,6 +1,8 @@
 //! Native f32 color ingestion (8/16/f32/Gray), YCbCr transform, and Sharp YUV (Invariant I & VI).
 
+pub mod auto_subsampling;
 pub mod sharpyuv;
+pub mod xyb;
 
 use crate::SubsamplingMode;
 use crate::prof::{Profiler, Stage};
@@ -84,7 +86,7 @@ pub const fn resolve_subsampling(mode: SubsamplingMode) -> ResolvedSubsampling {
     }
 }
 
-fn pad_plane_replicate(
+pub(crate) fn pad_plane_replicate(
     src: &[f32],
     w: usize,
     h: usize,

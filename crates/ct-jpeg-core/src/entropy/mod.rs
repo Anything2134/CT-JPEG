@@ -210,6 +210,17 @@ impl<'a> BitWriter<'a> {
 }
 
 #[inline]
+fn comp_index(comp_id: u8, comp_ids: [u8; 3]) -> usize {
+    if comp_id == comp_ids[0] {
+        0
+    } else if comp_id == comp_ids[1] {
+        1
+    } else {
+        2
+    }
+}
+
+#[inline]
 fn encode_ssss_and_bits(val: i16) -> (u8, u16) {
     if val == 0 {
         return (0, 0);
@@ -371,11 +382,12 @@ pub fn build_empirical_tables(
     (dc_tables, ac_tables)
 }
 
-/// Encodes optimal 2-pass Baseline JPEG (SOF0) into `out` (DHT + SOS + ECS).
-pub fn encode_baseline_sof0(
+/// Encodes optimal 2-pass Baseline JPEG (SOF0) into `out` with explicit component IDs.
+pub fn encode_baseline_sof0_with_ids(
     out: &mut Vec<u8>,
     planes: &ImagePlanesF32,
     comp_blocks: &[Vec<[i16; 64]>],
+    comp_ids: [u8; 3],
 ) {
     let (dc_tables, ac_tables) = build_empirical_tables(planes, comp_blocks);
 
@@ -388,9 +400,9 @@ pub fn encode_baseline_sof0(
     }
 
     let sos_comps: Vec<(u8, u8, u8)> = if is_gray {
-        vec![(1, 0, 0)]
+        vec![(comp_ids[0], 0, 0)]
     } else {
-        vec![(1, 0, 0), (2, 1, 1), (3, 1, 1)]
+        vec![(comp_ids[0], 0, 0), (comp_ids[1], 1, 1), (comp_ids[2], 1, 1)]
     };
     write_sos(out, &sos_comps, 0, 63, 0, 0);
     run_baseline_pass(
@@ -400,6 +412,15 @@ pub fn encode_baseline_sof0(
         Some(&ac_tables),
         Some(out),
     );
+}
+
+/// Encodes optimal 2-pass Baseline JPEG (SOF0) into `out` with standard component IDs `[1, 2, 3]`.
+pub fn encode_baseline_sof0(
+    out: &mut Vec<u8>,
+    planes: &ImagePlanesF32,
+    comp_blocks: &[Vec<[i16; 64]>],
+) {
+    encode_baseline_sof0_with_ids(out, planes, comp_blocks, [1, 2, 3]);
 }
 
 /// Descriptor for a single progressive SOF2 scan.
@@ -477,6 +498,7 @@ fn emit_eob_refine(
 fn run_progressive_dc_first_pass(
     planes: &ImagePlanesF32,
     comp_blocks: &[Vec<[i16; 64]>],
+    comp_ids: [u8; 3],
     comps: &[u8],
     al: u8,
     dc_tables: Option<&[HuffmanTable; 2]>,
@@ -487,7 +509,7 @@ fn run_progressive_dc_first_pass(
     let mut prev_dc = [0i16; 3];
 
     if comps.len() == 1 {
-        let cid = usize::from(comps[0] - 1);
+        let cid = comp_index(comps[0], comp_ids);
         let plane = &planes.planes[cid];
         let stride = plane.padded_width / 8;
         let tbl_idx = if cid == 0 { 0 } else { 1 };
@@ -510,7 +532,7 @@ fn run_progressive_dc_first_pass(
         for mcu_y in 0..planes.mcu_rows {
             for mcu_x in 0..planes.mcu_cols {
                 for &comp_id in comps {
-                    let cid = usize::from(comp_id - 1);
+                    let cid = comp_index(comp_id, comp_ids);
                     if cid == 0 {
                         for dy in 0..usize::from(yv) {
                             for dx in 0..usize::from(yh) {
@@ -544,6 +566,7 @@ fn emit_progressive_dc_refine(
     out: &mut Vec<u8>,
     planes: &ImagePlanesF32,
     comp_blocks: &[Vec<[i16; 64]>],
+    comp_ids: [u8; 3],
     comps: &[u8],
     ah: u8,
     al: u8,
@@ -553,7 +576,7 @@ fn emit_progressive_dc_refine(
     let mut bw = BitWriter::new(out);
 
     if comps.len() == 1 {
-        let cid = usize::from(comps[0] - 1);
+        let cid = comp_index(comps[0], comp_ids);
         let plane = &planes.planes[cid];
         let stride = plane.padded_width / 8;
         for by in 0..plane.blocks_h() {
@@ -568,7 +591,7 @@ fn emit_progressive_dc_refine(
         for mcu_y in 0..planes.mcu_rows {
             for mcu_x in 0..planes.mcu_cols {
                 for &comp_id in comps {
-                    let cid = usize::from(comp_id - 1);
+                    let cid = comp_index(comp_id, comp_ids);
                     if cid == 0 {
                         for dy in 0..usize::from(yv) {
                             for dx in 0..usize::from(yh) {
@@ -834,12 +857,13 @@ fn emit_progressive_ac_scan(out: &mut Vec<u8>, scan: &AcScanView<'_>) {
     }
 }
 
-/// Encodes an arbitrary progressive SOF2 scan script into `out`.
-pub fn encode_progressive_script(
+/// Encodes an arbitrary progressive SOF2 scan script into `out` with explicit component IDs.
+pub fn encode_progressive_script_with_ids(
     out: &mut Vec<u8>,
     planes: &ImagePlanesF32,
     comp_blocks: &[Vec<[i16; 64]>],
     script: &[ProgressiveScanSpec],
+    comp_ids: [u8; 3],
 ) {
     for spec in script {
         if spec.ss == 0 && spec.se == 0 {
@@ -847,6 +871,7 @@ pub fn encode_progressive_script(
                 let freqs = run_progressive_dc_first_pass(
                     planes,
                     comp_blocks,
+                    comp_ids,
                     &spec.comps,
                     spec.al,
                     None,
@@ -860,7 +885,7 @@ pub fn encode_progressive_script(
                 let mut wrote_t0 = false;
                 let mut wrote_t1 = false;
                 for &comp_id in &spec.comps {
-                    let tid = if comp_id == 1 { 0 } else { 1 };
+                    let tid = if comp_id == comp_ids[0] { 0 } else { 1 };
                     if tid == 0 && !wrote_t0 {
                         write_dht(out, 0, 0, &tables[0]);
                         wrote_t0 = true;
@@ -878,17 +903,26 @@ pub fn encode_progressive_script(
                 run_progressive_dc_first_pass(
                     planes,
                     comp_blocks,
+                    comp_ids,
                     &spec.comps,
                     spec.al,
                     Some(&tables),
                     Some(out),
                 );
             } else {
-                emit_progressive_dc_refine(out, planes, comp_blocks, &spec.comps, spec.ah, spec.al);
+                emit_progressive_dc_refine(
+                    out,
+                    planes,
+                    comp_blocks,
+                    comp_ids,
+                    &spec.comps,
+                    spec.ah,
+                    spec.al,
+                );
             }
         } else {
             for &comp_id in &spec.comps {
-                let cid = usize::from(comp_id - 1);
+                let cid = comp_index(comp_id, comp_ids);
                 let plane = &planes.planes[cid];
                 let view = AcScanView {
                     comp_id,
@@ -905,6 +939,16 @@ pub fn encode_progressive_script(
             }
         }
     }
+}
+
+/// Encodes an arbitrary progressive SOF2 scan script into `out` using `[1, 2, 3]` IDs.
+pub fn encode_progressive_script(
+    out: &mut Vec<u8>,
+    planes: &ImagePlanesF32,
+    comp_blocks: &[Vec<[i16; 64]>],
+    script: &[ProgressiveScanSpec],
+) {
+    encode_progressive_script_with_ids(out, planes, comp_blocks, script, [1, 2, 3]);
 }
 
 /// Encodes compliant Progressive JPEG (SOF2) using the default canonical scan script.
