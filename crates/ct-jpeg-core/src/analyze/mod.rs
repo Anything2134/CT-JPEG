@@ -5,6 +5,8 @@
 //! - Classical 2x2 Scharr Gradient Structure Tensor directional coherency (no CDEF patents)
 //! - Weber dark-shadow sensitivity and smooth gradient ramp protection (Invariant III)
 
+pub mod source_jpeg;
+
 use crate::color::{PlaneF32, ResolvedSubsampling};
 use crate::{EncoderConfig, TuneProfile};
 use rayon::prelude::*;
