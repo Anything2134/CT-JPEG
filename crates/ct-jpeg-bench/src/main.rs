@@ -112,8 +112,9 @@ fn decode_to_srgb_png(input: &Path, output: &Path) -> Result<(), String> {
             xform
                 .transform(&raw, &mut srgb)
                 .map_err(|e| format!("ICC apply error: {e:?}"))?;
-            let img = image::RgbImage::from_raw(u32::from(info.width), u32::from(info.height), srgb)
-                .ok_or_else(|| "decoded buffer size mismatch".to_owned())?;
+            let img =
+                image::RgbImage::from_raw(u32::from(info.width), u32::from(info.height), srgb)
+                    .ok_or_else(|| "decoded buffer size mismatch".to_owned())?;
             return img.save(output).map_err(|e| e.to_string());
         }
     }
