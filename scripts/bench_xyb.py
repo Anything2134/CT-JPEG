@@ -365,6 +365,8 @@ def main() -> int:
             md_lines.append(f"## `{dom_id}` ({processed} image(s))")
             if role == "reencode_only":
                 md_lines.append(f"- Generational anomalies detected: `{len(anomalies)}`")
+                for line in anomalies[:10]:
+                    md_lines.append(f"  - `{line}`")
             md_lines.append(
                 "| Encoder | Q | Bytes | BPP | Wall (ms) | CPU (ms) | RSS (KB) | Butteraugli | SSIMULACRA2 | CIEDE2000 | CVVDP (JOD) | CAMBI |"
             )

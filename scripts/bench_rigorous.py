@@ -168,18 +168,16 @@ class CvvdpEvaluator:
         return arr
 
     def predict_jod(self, ref_img: Path, dist_img: Path, tmp_dir: Path) -> float | None:
-        ref_for_cvvdp = ref_img
-        if ref_img.suffix.lower() in (".tif", ".tiff"):
-            from PIL import Image  # type: ignore[import-not-found]
-
-            ref_png = tmp_dir / "cvvdp_ref.png"
-            with Image.open(ref_img) as im:
-                im.convert("RGB").save(ref_png, format="PNG")
-            ref_for_cvvdp = ref_png
+        _ = tmp_dir
+        from PIL import Image  # type: ignore[import-not-found]
 
         try:
-            arr_ref = self._ensure_hwc_rgb(self._pycvvdp.load_image_as_array(str(ref_for_cvvdp)))
-            arr_test = self._ensure_hwc_rgb(self._pycvvdp.load_image_as_array(str(dist_img)))
+            with Image.open(ref_img) as im_r:
+                arr_ref = self._np.asarray(im_r.convert("RGB"), dtype=self._np.uint8)
+            with Image.open(dist_img) as im_t:
+                arr_test = self._np.asarray(im_t.convert("RGB"), dtype=self._np.uint8)
+            arr_ref = self._ensure_hwc_rgb(arr_ref)
+            arr_test = self._ensure_hwc_rgb(arr_test)
             jod, _stats = self._metric.predict(arr_test, arr_ref, dim_order="HWC")
             if hasattr(jod, "item"):
                 return float(jod.item())
@@ -469,6 +467,8 @@ def main() -> int:
             md_lines.append(f"## `{dom_id}` ({processed} image(s))")
             if role == "reencode_only":
                 md_lines.append(f"- Generational anomalies detected: `{len(anomalies)}`")
+                for line in anomalies[:10]:
+                    md_lines.append(f"  - `{line}`")
             md_lines.append(
                 "| Encoder | Q | Bytes | BPP | Wall (ms) | CPU (ms) | RSS (KB) | Butteraugli | SSIMULACRA2 | CIEDE2000 | CVVDP (JOD) | CAMBI |"
             )
