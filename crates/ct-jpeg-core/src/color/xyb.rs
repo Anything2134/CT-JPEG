@@ -20,8 +20,8 @@ const B_RANGE: f32 = 0.680;
 
 // Covers all 8 corners of scaled XYB cube strictly inside (0, 1) without clamping
 const S_MIN: f64 = -0.10;
-const S_SPAN: f64 = 1.40;
-const L_MAX: f64 = 2.20;
+const S_SPAN: f64 = 1.60;
+const L_MAX: f64 = 3.40;
 
 /// Converts planar `[0.0, 255.0]` sRGB channels into scaled `[0.0, 255.0]` `(X, Y, B_opp)` planes.
 #[must_use]
@@ -314,6 +314,29 @@ mod tests {
             planes.planes[0].data[..5]
                 .iter()
                 .all(|&v| (0.0..=255.0).contains(&v))
+        );
+
+        // Verify all 8 corners of scaled XYB cube sit strictly inside (S_MIN, S_MIN + S_SPAN)
+        let c0 = f64::from(CUBE_BIAS);
+        for ix in 0..2 {
+            let x = f64::from(X_MIN) + (ix as f64) * f64::from(X_RANGE);
+            for iy in 0..2 {
+                let y = (iy as f64) * f64::from(Y_RANGE);
+                for ib in 0..2 {
+                    let b_opp = f64::from(B_MIN) + (ib as f64) * f64::from(B_RANGE);
+                    for val in [y + x + c0, y - x + c0, y + b_opp + c0] {
+                        let u = (val - S_MIN) / S_SPAN;
+                        assert!(
+                            u > 0.0 && u < 1.0,
+                            "CLUT corner clipped: val={val}, u={u}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            (S_MIN + S_SPAN).powi(3) <= L_MAX,
+            "M_curve upper bound exceeds L_MAX"
         );
     }
 }
