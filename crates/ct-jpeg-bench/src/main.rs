@@ -158,8 +158,12 @@ fn parse_ppm_p6(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if tokens[0] != "P6" || tokens[3] != "255" {
         return Err(format!("unsupported PPM header: {:?}", tokens));
     }
-    let w: u32 = tokens[1].parse().map_err(|_| "invalid PPM width".to_owned())?;
-    let h: u32 = tokens[2].parse().map_err(|_| "invalid PPM height".to_owned())?;
+    let w: u32 = tokens[1]
+        .parse()
+        .map_err(|_| "invalid PPM width".to_owned())?;
+    let h: u32 = tokens[2]
+        .parse()
+        .map_err(|_| "invalid PPM height".to_owned())?;
     if pos < bytes.len() {
         pos += 1;
     }
@@ -173,7 +177,13 @@ fn parse_ppm_p6(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 fn tag_ascii(slice: &[u8]) -> String {
     slice
         .iter()
-        .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+        .map(|&b| {
+            if (0x20..=0x7E).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
         .collect()
 }
 
@@ -190,8 +200,10 @@ fn inspect_icc_header(icc: &[u8]) -> serde_json::Value {
             break;
         }
         let sig = tag_ascii(&icc[pos..pos + 4]);
-        let off = u32::from_be_bytes([icc[pos + 4], icc[pos + 5], icc[pos + 6], icc[pos + 7]]) as usize;
-        let len = u32::from_be_bytes([icc[pos + 8], icc[pos + 9], icc[pos + 10], icc[pos + 11]]) as usize;
+        let off =
+            u32::from_be_bytes([icc[pos + 4], icc[pos + 5], icc[pos + 6], icc[pos + 7]]) as usize;
+        let len =
+            u32::from_be_bytes([icc[pos + 8], icc[pos + 9], icc[pos + 10], icc[pos + 11]]) as usize;
         if sig == "A2B0" && off + 4 <= icc.len() {
             a2b0_type = tag_ascii(&icc[off..off + 4]);
         }
@@ -254,7 +266,11 @@ fn inspect_jpeg_markers(bytes: &[u8]) -> serde_json::Value {
                     } else {
                         format!("{cid}")
                     };
-                    comps.push(format!("{ch}:HV={:#04x}:Q={}", seg[cpos + 1], seg[cpos + 2]));
+                    comps.push(format!(
+                        "{ch}:HV={:#04x}:Q={}",
+                        seg[cpos + 1],
+                        seg[cpos + 2]
+                    ));
                     cpos += 3;
                 }
             }
@@ -474,7 +490,10 @@ fn run_diagnose_xyb(
                 }
             }
             Err(e) => {
-                paths.insert("moxcms_error".to_owned(), serde_json::json!(format!("{e:?}")));
+                paths.insert(
+                    "moxcms_error".to_owned(),
+                    serde_json::json!(format!("{e:?}")),
+                );
             }
         }
     }
