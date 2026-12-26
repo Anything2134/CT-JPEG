@@ -109,17 +109,22 @@ fn decode_to_srgb_png(input: &Path, output: &Path) -> Result<(), String> {
                 .map_err(|e| format!("ICC parse error: {e:?}"))?;
             let dst_prof = moxcms::ColorProfile::new_srgb();
             let xform = src_prof
-                .create_transform_8bit(
+                .create_transform_f32(
                     moxcms::Layout::Rgb,
                     &dst_prof,
                     moxcms::Layout::Rgb,
                     moxcms::TransformOptions::default(),
                 )
                 .map_err(|e| format!("ICC transform error: {e:?}"))?;
-            let mut srgb = vec![0u8; raw.len()];
+            let in_f32: Vec<f32> = raw.iter().map(|&v| f32::from(v) / 255.0).collect();
+            let mut out_f32 = vec![0.0f32; in_f32.len()];
             xform
-                .transform(&raw, &mut srgb)
+                .transform(&in_f32, &mut out_f32)
                 .map_err(|e| format!("ICC apply error: {e:?}"))?;
+            let srgb: Vec<u8> = out_f32
+                .iter()
+                .map(|&v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
+                .collect();
             let img =
                 image::RgbImage::from_raw(u32::from(info.width), u32::from(info.height), srgb)
                     .ok_or_else(|| "decoded buffer size mismatch".to_owned())?;
@@ -1135,5 +1140,44 @@ mod tests {
         let j_rep = ct_jpeg_core::encode_rgb8(w, h, &q50_px, &cfg_rep).expect("reencode");
         conformance::verify_jpeg_decoders(&j_rep, w as u16, h as u16, false)
             .expect("reencode decode");
+    }
+    #[test]
+    fn phase4b_hdr_gainmap_decodes_both_primary_and_secondary_streams() {
+        let (w, h) = (48u32, 32u32);
+        let mut hdr = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let hi = if x >= 24 { 3.5 } else { 0.5 };
+                hdr.push(hi * (0.3 + (x as f32) * 0.01));
+                hdr.push(hi * (0.2 + (y as f32) * 0.015));
+                hdr.push(hi * 0.25);
+            }
+        }
+        let cfg = ct_jpeg_core::EncoderConfig {
+            hdr_gainmap: true,
+            ..Default::default()
+        };
+        let empty = ct_jpeg_core::MetadataPayload::default();
+        let out = ct_jpeg_core::encode_rgb_f32_with_options(w, h, &hdr, &cfg, &empty)
+            .expect("hdr gainmap encode");
+
+        let mpf_pos = out
+            .jpeg
+            .windows(4)
+            .position(|sig| sig == b"MPF\0")
+            .expect("MPF marker");
+        let tiff_start = mpf_pos + 4;
+        let gm_off = u32::from_le_bytes(
+            out.jpeg[tiff_start + 78..tiff_start + 82]
+                .try_into()
+                .expect("gm off"),
+        ) as usize;
+        let gm_bytes = &out.jpeg[tiff_start + gm_off..];
+        let primary_bytes = &out.jpeg[..tiff_start + gm_off];
+
+        conformance::verify_jpeg_decoders(primary_bytes, w as u16, h as u16, false)
+            .expect("primary SDR decode");
+        conformance::verify_jpeg_decoders(gm_bytes, w as u16, h as u16, false)
+            .expect("secondary gainmap decode");
     }
 }

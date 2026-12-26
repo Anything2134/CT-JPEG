@@ -351,7 +351,12 @@ fn main() -> ExitCode {
         }
         other => {
             let rgb8 = other.to_rgb8().into_raw();
-            ct_jpeg_core::encode_rgb8_with_options(w, h, &rgb8, &cfg, &meta)
+            if cfg.hdr_gainmap {
+                let lin = ct_jpeg_core::container::gainmap::srgb8_to_linear_rgb(&rgb8);
+                ct_jpeg_core::encode_rgb_f32_with_options(w, h, &lin, &cfg, &meta)
+            } else {
+                ct_jpeg_core::encode_rgb8_with_options(w, h, &rgb8, &cfg, &meta)
+            }
         }
     };
 

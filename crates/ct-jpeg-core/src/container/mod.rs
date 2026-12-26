@@ -1,5 +1,7 @@
 //! ITU-T T.81 JPEG marker formatting and EXIF/XMP/ICC metadata segment writers.
 
+pub mod gainmap;
+
 use crate::MetadataMode;
 use crate::color::ResolvedSubsampling;
 use crate::entropy::HuffmanTable;

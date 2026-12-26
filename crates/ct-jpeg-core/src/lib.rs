@@ -25,6 +25,7 @@ use color::{
     unpack_rgb_f32_to_planar, unpack_rgb8_to_planar, unpack_rgb16_to_planar,
 };
 pub use container::MetadataPayload;
+pub use container::gainmap::encode_hdr_gainmap_f32;
 use container::{
     write_dqt, write_eoi, write_metadata, write_sof_with_ids, write_soi_and_adobe_rgb,
     write_soi_and_jfif,
@@ -903,6 +904,15 @@ pub fn encode_rgb_f32_with_options(
         config,
     )?;
     let mut profiler = Profiler::new(config.profile);
+    if config.hdr_gainmap {
+        let jpeg = profiler.measure(Stage::Bitpack, || {
+            encode_hdr_gainmap_f32(width, height, rgb_f32, config, meta)
+        })?;
+        return Ok(EncodeOutput {
+            jpeg,
+            profile_report: profiler.report(),
+        });
+    }
     let (r, g, b) = profiler.measure(Stage::Color, || unpack_rgb_f32_to_planar(rgb_f32));
     encode_planar_rgb(
         width,
