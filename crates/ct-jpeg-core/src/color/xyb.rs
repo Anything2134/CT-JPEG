@@ -299,13 +299,21 @@ mod tests {
     fn xyb_icc_v4_mab_profile_is_compact_and_well_formed() {
         let icc = xyb_icc_profile();
         assert_eq!(&icc[36..40], b"acsp");
-        assert!(icc.len() < 3_000, "expected compact <3KB ICC, got {}", icc.len());
+        assert!(
+            icc.len() < 3_000,
+            "expected compact <3KB ICC, got {}",
+            icc.len()
+        );
 
         let r = [0.0f32, 255.0, 255.0, 0.0, 0.0];
         let g = [0.0f32, 255.0, 0.0, 255.0, 0.0];
         let b = [0.0f32, 255.0, 0.0, 0.0, 255.0];
         let planes = srgb_to_xyb_planes(5, 1, (&r, &g, &b));
         assert_eq!(planes.planes.len(), 3);
-        assert!(planes.planes[0].data[..5].iter().all(|&v| (0.0..=255.0).contains(&v)));
+        assert!(
+            planes.planes[0].data[..5]
+                .iter()
+                .all(|&v| (0.0..=255.0).contains(&v))
+        );
     }
 }
