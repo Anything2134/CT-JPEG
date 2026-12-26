@@ -50,6 +50,13 @@ enum BenchCmd {
     CheckDeterminism { file_a: PathBuf, file_b: PathBuf },
     /// Decodes an image to RGB8 PNG applying embedded ICC -> sRGB when present.
     DecodeSrgb { input: PathBuf, output: PathBuf },
+    /// Runs forensic decoder/CMS/pixel diagnostics for an XYB JPEG against its reference.
+    DiagnoseXyb {
+        reference: PathBuf,
+        jpeg: PathBuf,
+        #[arg(long)]
+        lcms_decoded: Option<PathBuf>,
+    },
 }
 
 fn make_synthetic_gradient_and_edges(width: u32, height: u32) -> Vec<u8> {
@@ -124,6 +131,379 @@ fn decode_to_srgb_png(input: &Path, output: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .to_rgb8();
     img.save(output).map_err(|e| e.to_string())
+}
+
+fn parse_ppm_p6(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut pos = 0usize;
+    let mut tokens: Vec<String> = Vec::with_capacity(4);
+    while tokens.len() < 4 {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'#' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        let start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start == pos {
+            return Err("unexpected EOF parsing PPM header".to_owned());
+        }
+        tokens.push(String::from_utf8_lossy(&bytes[start..pos]).into_owned());
+    }
+    if tokens[0] != "P6" || tokens[3] != "255" {
+        return Err(format!("unsupported PPM header: {:?}", tokens));
+    }
+    let w: u32 = tokens[1].parse().map_err(|_| "invalid PPM width".to_owned())?;
+    let h: u32 = tokens[2].parse().map_err(|_| "invalid PPM height".to_owned())?;
+    if pos < bytes.len() {
+        pos += 1;
+    }
+    let need = (w as usize) * (h as usize) * 3;
+    if bytes.len() < pos + need {
+        return Err("truncated PPM pixel payload".to_owned());
+    }
+    Ok((w, h, bytes[pos..pos + need].to_vec()))
+}
+
+fn tag_ascii(slice: &[u8]) -> String {
+    slice
+        .iter()
+        .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
+        .collect()
+}
+
+fn inspect_icc_header(icc: &[u8]) -> serde_json::Value {
+    if icc.len() < 132 {
+        return serde_json::json!({ "len": icc.len(), "valid": false });
+    }
+    let tag_count = u32::from_be_bytes([icc[128], icc[129], icc[130], icc[131]]) as usize;
+    let mut tags = Vec::new();
+    let mut a2b0_type = "none".to_owned();
+    let mut pos = 132usize;
+    for _ in 0..tag_count.min(64) {
+        if pos + 12 > icc.len() {
+            break;
+        }
+        let sig = tag_ascii(&icc[pos..pos + 4]);
+        let off = u32::from_be_bytes([icc[pos + 4], icc[pos + 5], icc[pos + 6], icc[pos + 7]]) as usize;
+        let len = u32::from_be_bytes([icc[pos + 8], icc[pos + 9], icc[pos + 10], icc[pos + 11]]) as usize;
+        if sig == "A2B0" && off + 4 <= icc.len() {
+            a2b0_type = tag_ascii(&icc[off..off + 4]);
+        }
+        tags.push(format!("{sig}({len}B)"));
+        pos += 12;
+    }
+    let intent = u32::from_be_bytes([icc[64], icc[65], icc[66], icc[67]]);
+    serde_json::json!({
+        "len": icc.len(),
+        "version": format!("{}.{}", icc[8], icc[9] >> 4),
+        "class": tag_ascii(&icc[12..16]),
+        "color_space": tag_ascii(&icc[16..20]),
+        "pcs": tag_ascii(&icc[20..24]),
+        "intent": intent,
+        "a2b0_type": a2b0_type,
+        "tags": tags,
+    })
+}
+
+fn inspect_jpeg_markers(bytes: &[u8]) -> serde_json::Value {
+    let mut pos = 2usize;
+    let mut sof = "none".to_owned();
+    let mut comps: Vec<String> = Vec::new();
+    let mut app14_transform: Option<u8> = None;
+    let mut app2_icc_chunks = 0usize;
+
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            pos += 1;
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) || pos + 2 > bytes.len() {
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if len < 2 || pos + len > bytes.len() {
+            break;
+        }
+        let seg = &bytes[pos + 2..pos + len];
+        if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) && seg.len() >= 6 {
+            sof = format!("SOF{}", marker - 0xC0);
+            let nf = usize::from(seg[5]);
+            let mut cpos = 6usize;
+            for _ in 0..nf {
+                if cpos + 3 <= seg.len() {
+                    let cid = seg[cpos];
+                    let ch = if (0x20..=0x7E).contains(&cid) {
+                        format!("'{}'", cid as char)
+                    } else {
+                        format!("{cid}")
+                    };
+                    comps.push(format!("{ch}:HV={:#04x}:Q={}", seg[cpos + 1], seg[cpos + 2]));
+                    cpos += 3;
+                }
+            }
+        } else if marker == 0xEE && seg.len() >= 12 && &seg[..5] == b"Adobe" {
+            app14_transform = Some(seg[11]);
+        } else if marker == 0xE2 && seg.starts_with(b"ICC_PROFILE\0") {
+            app2_icc_chunks += 1;
+        }
+        pos += len;
+    }
+
+    serde_json::json!({
+        "sof": sof,
+        "components": comps,
+        "app14_transform": app14_transform,
+        "app2_icc_chunks": app2_icc_chunks,
+    })
+}
+
+fn diff_buffers(a: &[u8], b: &[u8]) -> serde_json::Value {
+    let n = a.len().min(b.len());
+    let mut max_d = 0u8;
+    let mut sum = 0u64;
+    let mut mismatch = 0usize;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = x.abs_diff(y);
+        if d > 0 {
+            mismatch += 1;
+        }
+        if d > max_d {
+            max_d = d;
+        }
+        sum += u64::from(d);
+    }
+    serde_json::json!({
+        "max_abs_diff": max_d,
+        "mean_abs_diff": (sum as f64) / (n.max(1) as f64),
+        "mismatch_samples": mismatch,
+    })
+}
+
+fn score_diag_candidate(
+    ref_rgb: &[u8],
+    dec_rgb: &[u8],
+    raw_xyb: &[u8],
+    w: u32,
+    h: u32,
+) -> Result<serde_json::Value, String> {
+    let scores = metrics::evaluate_rgb8(ref_rgb, dec_rgb, w, h).map_err(|e| e.to_string())?;
+    let (r_px, _) = ref_rgb.as_chunks::<3>();
+    let (d_px, _) = dec_rgb.as_chunks::<3>();
+    let (x_px, _) = raw_xyb.as_chunks::<3>();
+
+    let mut worst_sq = 0i32;
+    let mut worst_idx = 0usize;
+    let mut ref_sum = [0f64; 3];
+    let mut dec_sum = [0f64; 3];
+
+    for (i, (rp, dp)) in r_px.iter().zip(d_px.iter()).enumerate() {
+        let dr = i32::from(rp[0]) - i32::from(dp[0]);
+        let dg = i32::from(rp[1]) - i32::from(dp[1]);
+        let db = i32::from(rp[2]) - i32::from(dp[2]);
+        let sq = dr * dr + dg * dg + db * db;
+        if sq > worst_sq {
+            worst_sq = sq;
+            worst_idx = i;
+        }
+        for c in 0..3 {
+            ref_sum[c] += f64::from(rp[c]);
+            dec_sum[c] += f64::from(dp[c]);
+        }
+    }
+
+    let n = r_px.len().max(1) as f64;
+    let wx = worst_idx % (w as usize);
+    let wy = worst_idx / (w as usize);
+    Ok(serde_json::json!({
+        "butteraugli": scores.butteraugli,
+        "ssimulacra2": scores.ssimulacra2,
+        "mean_ciede2000": scores.mean_ciede2000,
+        "p95_ciede2000": scores.p95_ciede2000,
+        "mean_ref_rgb": [ref_sum[0] / n, ref_sum[1] / n, ref_sum[2] / n],
+        "mean_dec_rgb": [dec_sum[0] / n, dec_sum[1] / n, dec_sum[2] / n],
+        "worst_pixel": {
+            "x": wx,
+            "y": wy,
+            "ref_rgb": r_px[worst_idx],
+            "raw_xyb": x_px.get(worst_idx).copied().unwrap_or([0, 0, 0]),
+            "dec_rgb": d_px[worst_idx],
+            "rms_rgb_err": (f64::from(worst_sq) / 3.0).sqrt(),
+        }
+    }))
+}
+
+fn run_diagnose_xyb(
+    reference: &Path,
+    jpeg: &Path,
+    lcms_decoded: Option<&Path>,
+) -> Result<serde_json::Value, String> {
+    use image::ImageDecoder as _;
+
+    let mut rdec = image::ImageReader::open(reference)
+        .map_err(image::ImageError::IoError)
+        .and_then(|r| r.with_guessed_format().map_err(image::ImageError::IoError))
+        .and_then(|r| r.into_decoder())
+        .map_err(|e| e.to_string())?;
+    let ref_icc = rdec.icc_profile().ok().flatten();
+    let ref_color = format!("{:?}", rdec.color_type());
+    let ref_img = image::DynamicImage::from_decoder(rdec)
+        .map_err(|e| e.to_string())?
+        .to_rgb8();
+    let (w, h) = ref_img.dimensions();
+    let ref_rgb = ref_img.into_raw();
+
+    let jbytes = std::fs::read(jpeg).map_err(|e| e.to_string())?;
+    let marker_info = inspect_jpeg_markers(&jbytes);
+
+    let mut idec =
+        image::codecs::jpeg::JpegDecoder::new(Cursor::new(&jbytes)).map_err(|e| e.to_string())?;
+    let icc_opt = idec.icc_profile().ok().flatten();
+    let icc_info = icc_opt
+        .as_deref()
+        .map(inspect_icc_header)
+        .unwrap_or_else(|| serde_json::json!(null));
+
+    let mut zdec = zune_jpeg::JpegDecoder::new(Cursor::new(&jbytes));
+    let raw_zune = zdec.decode().map_err(|e| format!("{e:?}"))?;
+    let zune_cs = format!("{:?}", zdec.input_colorspace());
+
+    let mut clip_0 = [0usize; 3];
+    let mut clip_255 = [0usize; 3];
+    let (z_px, _) = raw_zune.as_chunks::<3>();
+    for p in z_px {
+        for c in 0..3 {
+            if p[c] == 0 {
+                clip_0[c] += 1;
+            } else if p[c] == 255 {
+                clip_255[c] += 1;
+            }
+        }
+    }
+
+    let djpeg_out = std::process::Command::new("djpeg")
+        .arg("-ppm")
+        .arg(jpeg)
+        .output();
+    let (djpeg_parity, raw_djpeg) = match djpeg_out {
+        Ok(out) if out.status.success() => match parse_ppm_p6(&out.stdout) {
+            Ok((_dw, _dh, px)) => (diff_buffers(&raw_zune, &px), Some(px)),
+            Err(e) => (serde_json::json!({ "error": e }), None),
+        },
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            (serde_json::json!({ "error": err }), None)
+        }
+        Err(e) => (serde_json::json!({ "skipped": e.to_string() }), None),
+    };
+
+    let mut paths = serde_json::Map::new();
+    let expected_rgb = (w as usize) * (h as usize) * 3;
+    if let Some(icc) = icc_opt.as_deref()
+        && !icc.is_empty()
+        && raw_zune.len() == expected_rgb
+    {
+        match moxcms::ColorProfile::new_from_slice(icc) {
+            Ok(src_prof) => {
+                let dst_prof = moxcms::ColorProfile::new_srgb();
+                let opts = moxcms::TransformOptions::default();
+
+                // Path 1: moxcms 8-bit transform (current decode-srgb)
+                if let Ok(x8) = src_prof.create_transform_8bit(
+                    moxcms::Layout::Rgb,
+                    &dst_prof,
+                    moxcms::Layout::Rgb,
+                    opts,
+                ) {
+                    let mut out8 = vec![0u8; expected_rgb];
+                    if x8.transform(&raw_zune, &mut out8).is_ok() {
+                        let s = score_diag_candidate(&ref_rgb, &out8, &raw_zune, w, h)?;
+                        paths.insert("zune_moxcms_u8".to_owned(), s);
+                    }
+                }
+
+                // Path 2: moxcms f32 transform (no 8-bit baked LUT)
+                if let Ok(xf) = src_prof.create_transform_f32(
+                    moxcms::Layout::Rgb,
+                    &dst_prof,
+                    moxcms::Layout::Rgb,
+                    opts,
+                ) {
+                    let in_f: Vec<f32> = raw_zune.iter().map(|&v| f32::from(v) / 255.0).collect();
+                    let mut out_f = vec![0.0f32; expected_rgb];
+                    if xf.transform(&in_f, &mut out_f).is_ok() {
+                        let out_u8: Vec<u8> = out_f
+                            .iter()
+                            .map(|&v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
+                            .collect();
+                        let s = score_diag_candidate(&ref_rgb, &out_u8, &raw_zune, w, h)?;
+                        paths.insert("zune_moxcms_f32".to_owned(), s);
+                    }
+
+                    // Path 3: djpeg raw + moxcms f32
+                    if let Some(dj_px) = raw_djpeg.as_deref()
+                        && dj_px.len() == expected_rgb
+                    {
+                        let dj_f: Vec<f32> = dj_px.iter().map(|&v| f32::from(v) / 255.0).collect();
+                        let mut dj_out = vec![0.0f32; expected_rgb];
+                        if xf.transform(&dj_f, &mut dj_out).is_ok() {
+                            let dj_u8: Vec<u8> = dj_out
+                                .iter()
+                                .map(|&v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
+                                .collect();
+                            let s = score_diag_candidate(&ref_rgb, &dj_u8, dj_px, w, h)?;
+                            paths.insert("djpeg_moxcms_f32".to_owned(), s);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                paths.insert("moxcms_error".to_owned(), serde_json::json!(format!("{e:?}")));
+            }
+        }
+    }
+
+    if let Some(lcms_path) = lcms_decoded
+        && let Ok(limg) = image::open(lcms_path)
+    {
+        let lrgb = limg.to_rgb8().into_raw();
+        if lrgb.len() == expected_rgb {
+            let s = score_diag_candidate(&ref_rgb, &lrgb, &raw_zune, w, h)?;
+            paths.insert("lcms2_jpgicc".to_owned(), s);
+        }
+    }
+
+    Ok(serde_json::json!({
+        "reference": reference.display().to_string(),
+        "jpeg": jpeg.display().to_string(),
+        "jpeg_bytes": jbytes.len(),
+        "dimensions": [w, h],
+        "ref_color_type": ref_color,
+        "ref_icc_len": ref_icc.map(|v| v.len()),
+        "zune_input_colorspace": zune_cs,
+        "markers": marker_info,
+        "icc": icc_info,
+        "raw_xyb_clip_0": clip_0,
+        "raw_xyb_clip_255": clip_255,
+        "zune_vs_djpeg_raw": djpeg_parity,
+        "paths": paths,
+    }))
 }
 
 fn write_ppm_p6(path: &Path, rgb: &[u8], width: u32, height: u32) -> std::io::Result<()> {
@@ -367,6 +747,20 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        BenchCmd::DiagnoseXyb {
+            reference,
+            jpeg,
+            lcms_decoded,
+        } => match run_diagnose_xyb(&reference, &jpeg, lcms_decoded.as_deref()) {
+            Ok(report) => {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("diagnose-xyb error: {e}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

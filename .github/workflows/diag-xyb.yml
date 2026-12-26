@@ -1,0 +1,54 @@
+name: CT-JPEG XYB Forensic Diagnostic (Manual, ~1 min)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diagnose-xyb:
+    name: Diagnose XYB Decoder / ICC / Pixel Parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install diagnostic tools (libjpeg-turbo, liblcms2-utils, libraw-bin)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libjpeg-turbo-progs liblcms2-utils libraw-bin python3
+
+      - name: Restore cached reference encoders
+        uses: actions/cache@v5
+        with:
+          path: ~/.local/ct-jpeg-tools
+          key: ct-jpeg-ref-tools-v2-moz4.1.5-vmaf3.0.0-jpegli
+
+      - name: Add reference tools to PATH
+        run: echo "$HOME/.local/ct-jpeg-tools/bin" >> "$GITHUB_PATH"
+
+      - name: Build CT-JPEG workspace in release mode
+        run: cargo build --release --workspace
+
+      - name: Prepare 16-bit TIFFs from RAW corpus
+        run: bash scripts/prepare_corpus.sh
+
+      - name: Run forensic XYB diagnostic
+        run: python3 scripts/diagnose_xyb.py
+
+      - name: Publish forensic report to Summary
+        if: always() && hashFiles('diag_xyb_out/diag_xyb.md') != ''
+        run: cat diag_xyb_out/diag_xyb.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload forensic artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ct-jpeg-xyb-diagnostic
+          path: diag_xyb_out/
