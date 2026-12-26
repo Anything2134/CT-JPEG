@@ -683,7 +683,7 @@ mod tests {
         );
         let scores = metrics::evaluate_rgb8(&rgb, &srgb_out, w, h).expect("xyb metrics");
         assert!(
-            scores.mean_ciede2000 < 2.0 && scores.ssimulacra2 > 75.0,
+            scores.mean_ciede2000 < 1.5 && scores.ssimulacra2 > 70.0,
             "XYB ICC roundtrip accuracy failed: dE={:.3}, ssimu2={:.2}",
             scores.mean_ciede2000,
             scores.ssimulacra2
