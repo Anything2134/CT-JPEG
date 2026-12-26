@@ -22,9 +22,7 @@ const MPF_ENTRY1_OFF_REL: usize = 78;
 
 /// Tone-maps linear HDR RGB `[0.0, +inf)` to sRGB `u8` SDR + logarithmic Gain Map plane.
 #[must_use]
-pub fn tone_map_and_extract_gainmap(
-    hdr_linear_rgb: &[f32],
-) -> (Vec<u8>, Vec<u8>, f32, f32) {
+pub fn tone_map_and_extract_gainmap(hdr_linear_rgb: &[f32]) -> (Vec<u8>, Vec<u8>, f32, f32) {
     let (px, _) = hdr_linear_rgb.as_chunks::<3>();
     let mut max_log2 = 0.0f32;
     let mut min_log2 = 0.0f32;
@@ -224,9 +222,14 @@ pub fn encode_hdr_gainmap_f32(
         profile: false,
         ..Default::default()
     };
-    let gm_raw =
-        encode_gray8_with_options(width, height, &gainmap_gray8, &gm_cfg, &MetadataPayload::default())?
-            .jpeg;
+    let gm_raw = encode_gray8_with_options(
+        width,
+        height,
+        &gainmap_gray8,
+        &gm_cfg,
+        &MetadataPayload::default(),
+    )?
+    .jpeg;
     let gm_iso_app2 = build_iso_gainmap_app2(min_log2, max_log2);
     let (gm_jpeg, _) = insert_after_soi_app0(&gm_raw, &gm_iso_app2);
 
@@ -308,6 +311,10 @@ mod tests {
         assert_eq!(&container[gm_start..gm_start + 2], &[0xFF, 0xD8]);
         assert_eq!(gm_start + gm_size, container.len());
         assert_eq!(&container[container.len() - 2..], &[0xFF, 0xD9]);
-        assert!(container.windows(ISO_GAINMAP_URN.len()).any(|w| w == ISO_GAINMAP_URN));
+        assert!(
+            container
+                .windows(ISO_GAINMAP_URN.len())
+                .any(|w| w == ISO_GAINMAP_URN)
+        );
     }
 }
