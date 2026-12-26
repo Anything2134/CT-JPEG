@@ -326,10 +326,7 @@ mod tests {
                     let b_opp = f64::from(B_MIN) + (ib as f64) * f64::from(B_RANGE);
                     for val in [y + x + c0, y - x + c0, y + b_opp + c0] {
                         let u = (val - S_MIN) / S_SPAN;
-                        assert!(
-                            u > 0.0 && u < 1.0,
-                            "CLUT corner clipped: val={val}, u={u}"
-                        );
+                        assert!(u > 0.0 && u < 1.0, "CLUT corner clipped: val={val}, u={u}");
                     }
                 }
             }
