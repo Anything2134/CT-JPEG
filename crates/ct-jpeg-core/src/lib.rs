@@ -30,6 +30,9 @@ use container::{
     write_dqt, write_eoi, write_metadata, write_sof_with_ids, write_soi_and_adobe_rgb,
     write_soi_and_jfif,
 };
+use entropy::arithmetic::{
+    ArithConditioning, encode_sequential_arith_sof9_with_ids, write_sof9_with_ids,
+};
 use entropy::scan_opt::encode_optimal_progressive_sof2_with_ids;
 use entropy::{build_empirical_tables, encode_baseline_sof0_with_ids};
 use prof::{Profiler, Stage, StageReport};
@@ -606,7 +609,7 @@ fn encode_planes_internal(
     let dither_amp = gradient_dither_amplitude(effective_distance, config.tune);
     let use_trellis = config.speed <= 6;
     let use_dqt_opt = config.speed <= 2;
-    let use_pass2_feedback = config.speed <= 2;
+    let use_pass2_feedback = config.speed <= 2 && !config.arithmetic;
 
     let y_rate_p1 = TrellisRateModel::standard_annex_k(false);
     let c_rate_p1 = TrellisRateModel::standard_annex_k(true);
@@ -765,28 +768,47 @@ fn encode_planes_internal(
         write_dqt(&mut jpeg, 1, &qtables.cb);
         write_dqt(&mut jpeg, 2, &qtables.cr);
     }
-    write_sof_with_ids(
-        &mut jpeg,
-        config.progressive,
-        planes.width as u16,
-        planes.height as u16,
-        planes.subsampling,
-        comp_ids,
-    );
-    if config.progressive {
-        profiler.measure(Stage::ScanOpt, || {
-            encode_optimal_progressive_sof2_with_ids(
+    if config.arithmetic {
+        write_sof9_with_ids(
+            &mut jpeg,
+            planes.width as u16,
+            planes.height as u16,
+            planes.subsampling,
+            comp_ids,
+        );
+        profiler.measure(Stage::Bitpack, || {
+            encode_sequential_arith_sof9_with_ids(
                 &mut jpeg,
                 &planes,
                 &comp_blocks,
-                config.speed,
                 comp_ids,
+                ArithConditioning::default(),
             );
         });
     } else {
-        profiler.measure(Stage::Bitpack, || {
-            encode_baseline_sof0_with_ids(&mut jpeg, &planes, &comp_blocks, comp_ids);
-        });
+        write_sof_with_ids(
+            &mut jpeg,
+            config.progressive,
+            planes.width as u16,
+            planes.height as u16,
+            planes.subsampling,
+            comp_ids,
+        );
+        if config.progressive {
+            profiler.measure(Stage::ScanOpt, || {
+                encode_optimal_progressive_sof2_with_ids(
+                    &mut jpeg,
+                    &planes,
+                    &comp_blocks,
+                    config.speed,
+                    comp_ids,
+                );
+            });
+        } else {
+            profiler.measure(Stage::Bitpack, || {
+                encode_baseline_sof0_with_ids(&mut jpeg, &planes, &comp_blocks, comp_ids);
+            });
+        }
     }
     write_eoi(&mut jpeg);
 
@@ -1036,5 +1058,38 @@ mod tests {
                 assert_eq!(&o1.jpeg[o1.jpeg.len() - 2..], &[0xFF, 0xD9]);
             }
         }
+    }
+
+    #[test]
+    fn encodes_deterministic_arithmetic_sof9_across_threads() {
+        let (w, h) = (37u32, 29u32);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.push(((x * 11 + y * 5) % 256) as u8);
+                rgb.push(((x * 3 + y * 13) % 256) as u8);
+                rgb.push(((x * 17 + y * 7) % 256) as u8);
+            }
+        }
+        let c1 = EncoderConfig {
+            arithmetic: true,
+            threads: 1,
+            profile: true,
+            ..Default::default()
+        };
+        let c4 = EncoderConfig {
+            arithmetic: true,
+            threads: 4,
+            profile: true,
+            ..Default::default()
+        };
+        let o1 = encode_rgb8_with_report(w, h, &rgb, &c1).expect("1-thread arith encode");
+        let o4 = encode_rgb8_with_report(w, h, &rgb, &c4).expect("4-thread arith encode");
+        assert_eq!(o1.jpeg, o4.jpeg);
+        assert_eq!(&o1.jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&o1.jpeg[o1.jpeg.len() - 2..], &[0xFF, 0xD9]);
+        assert!(o1.jpeg.windows(2).any(|win| win == [0xFF, 0xC9]));
+        assert!(o1.jpeg.windows(2).any(|win| win == [0xFF, 0xCC]));
+        assert!(!o1.jpeg.windows(2).any(|win| win == [0xFF, 0xC4]));
     }
 }
