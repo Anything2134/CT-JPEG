@@ -1,6 +1,7 @@
 //! Length-limited Package-Merge Huffman builder (<=16 bits, phantom all-1s guard),
 //! T.81 BitWriter with 0xFF 0x00 stuffing, Baseline SOF0, and Progressive SOF2 (with Ah/Al).
 
+pub mod arithmetic;
 pub mod scan_opt;
 
 use crate::color::{ImagePlanesF32, ResolvedSubsampling};
