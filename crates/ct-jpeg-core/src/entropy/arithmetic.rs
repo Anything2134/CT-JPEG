@@ -1682,7 +1682,7 @@ mod tests {
         for (i, &dc) in dc_vals.iter().enumerate() {
             let mut b = [0i16; 64];
             b[0] = dc;
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 b[1] = (i as i16) - 5;
                 b[2] = 1;
                 b[3] = -2;
@@ -1794,7 +1794,7 @@ mod tests {
                         *slot = ((r >> 12) % (2 * scale + 1)) as i16 - scale as i16;
                     }
                 }
-                if i % 7 == 0 {
+                if i.is_multiple_of(7) {
                     b = [0i16; 64];
                 }
                 b
